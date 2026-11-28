@@ -1,0 +1,14 @@
+<Window x:Class="PersonalTunnel.YoutuLogin"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:wv="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
+        Title="悠兔官网登录" Width="980" Height="740" MinWidth="640" MinHeight="460"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" Loaded="Start">
+  <DockPanel Background="#EAF1EF">
+    <Border DockPanel.Dock="Top" Padding="16,11" Background="#EAF1EF">
+      <TextBlock x:Name="Instructions" TextWrapping="Wrap"
+        Text="在 youtu1.xyz 登录。进入首页后，在「订阅与导入」的电脑软件选项卡点 ClashMeta 的「一键导入」。"/>
+    </Border>
+    <wv:WebView2 x:Name="Browser"/>
+  </DockPanel>
+</Window>

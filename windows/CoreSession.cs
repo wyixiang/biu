@@ -1,0 +1,239 @@
+using System.Diagnostics;
+using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace PersonalTunnel;
+
+internal sealed class CoreSession : IDisposable
+{
+    public const int MaxProfile = 4 * 1024 * 1024;
+    public const string Group = "Tunnel";
+    public const string Automatic = "Automatic";
+    const string Probe = "https://www.gstatic.com/generate_204";
+    public const string Agent = "Clash.Meta/1.19.34";
+    public static readonly string Home = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PersonalTunnel");
+    public static readonly string Provider = Path.Combine(Home, "nodes.yaml");
+    public static readonly string Core = Path.Combine(AppContext.BaseDirectory, "mihomo.exe");
+    public static readonly string Choice = Path.Combine(Home, "node.txt");
+    readonly string secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+    readonly HttpClient api = new(new HttpClientHandler { UseProxy = false })
+    {
+        Timeout = TimeSpan.FromSeconds(10)
+    };
+    readonly KillOnCloseJob job = new();
+    Process? process;
+    public int ProxyPort { get; private set; }
+    public bool Active => process is { HasExited: false };
+
+    public static async Task<byte[]> Download(string raw)
+    {
+        if (!Uri.TryCreate(raw.Trim(), UriKind.Absolute, out var url) ||
+            url.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(url.UserInfo))
+            throw new TunnelException("请输入 HTTPS 订阅地址。");
+        using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        {
+            Timeout = TimeSpan.FromSeconds(25)
+        };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd(Agent);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        try
+        {
+            for (var hop = 0; hop < 5; hop++)
+            {
+                using var res = await client.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+                if ((int)res.StatusCode is >= 300 and < 400 && res.Headers.Location is { } next)
+                {
+                    url = new Uri(url, next);
+                    if (url.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(url.UserInfo)) break;
+                    continue;
+                }
+                if (!res.IsSuccessStatusCode)
+                    throw new TunnelException($"服务端返回 HTTP {(int)res.StatusCode}。");
+                if (res.Content.Headers.ContentLength > MaxProfile)
+                    throw new TunnelException("订阅文件超过 4 MB。");
+                await using var stream = await res.Content.ReadAsStreamAsync(timeout.Token);
+                return await ReadProfile(stream, timeout.Token);
+            }
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+        {
+            throw new TunnelException("下载失败。请检查网络或在面板重新复制订阅地址。");
+        }
+        throw new TunnelException("订阅跳转失败。");
+    }
+
+    public static async Task<byte[]> ReadProfile(Stream stream, CancellationToken cancel = default)
+    {
+        using var output = new MemoryStream();
+        var buf = new byte[8192];
+        while (true)
+        {
+            int count = await stream.ReadAsync(buf, cancel);
+            if (count == 0) break;
+            if (output.Length + count > MaxProfile) throw new TunnelException("订阅文件超过 4 MB。");
+            output.Write(buf, 0, count);
+        }
+        if (output.Length == 0) throw new TunnelException("订阅为空。");
+        return output.ToArray();
+    }
+
+    public static async Task<int> Import(byte[] data)
+    {
+        Directory.CreateDirectory(Home);
+        var file = Path.Combine(Home, "import-" + Guid.NewGuid().ToString("N") + ".yaml");
+        await File.WriteAllBytesAsync(file, data);
+        try
+        {
+            using var test = new CoreSession();
+            var names = await test.Start(tun: false, file);
+            File.Move(file, Provider, overwrite: true);
+            return names.Length - 1;
+        }
+        finally { File.Delete(file); }
+    }
+
+    public async Task<string[]> Start(bool tun, string provider)
+    {
+        if (!File.Exists(Core)) throw new TunnelException("请将官方 Mihomo 内核 mihomo.exe 放到程序目录。");
+        if (!File.Exists(provider)) throw new TunnelException("请先导入 ClashMeta 订阅。");
+        Directory.CreateDirectory(Home);
+        ProxyPort = FreePort();
+        int controller;
+        do { controller = FreePort(); } while (controller == ProxyPort);
+        var path = Path.Combine(Home, "runtime-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            await File.WriteAllTextAsync(path, Config(ProxyPort, controller, secret, Path.GetFileName(provider), tun));
+            var launch = new ProcessStartInfo(Core)
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            foreach (var arg in new[] { "-d", Home, "-f", path }) launch.ArgumentList.Add(arg);
+            process = Process.Start(launch) ?? throw new TunnelException("无法运行 Mihomo。");
+            job.Add(process);
+            process.OutputDataReceived += static (_, _) => { };
+            process.ErrorDataReceived += static (_, _) => { };
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+            api.BaseAddress = new Uri($"http://127.0.0.1:{controller}/");
+            api.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secret);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            while (!timeout.IsCancellationRequested)
+            {
+                if (!Active) break;
+                try
+                {
+                    using var res = await api.GetAsync($"proxies/{Group}", timeout.Token);
+                    if (res.IsSuccessStatusCode)
+                    {
+                        using var json = JsonDocument.Parse(await res.Content.ReadAsStringAsync(timeout.Token));
+                        var nodes = json.RootElement.GetProperty("all").EnumerateArray()
+                            .Select(x => x.GetString()).OfType<string>()
+                            .Where(x => x != "COMPATIBLE").ToArray();
+                        if (nodes.Length < 2)
+                            throw new TunnelException("没有读取到节点。请导入 ClashMeta YAML 节点列表。");
+                        return nodes;
+                    }
+                }
+                catch (HttpRequestException) { }
+                await Task.Delay(150, timeout.Token);
+            }
+            throw new TunnelException("Mihomo 未就绪。请检查订阅格式、端口或 TUN 管理员权限。");
+        }
+        catch (OperationCanceledException)
+        {
+            throw new TunnelException("Mihomo 启动超时。");
+        }
+        finally { File.Delete(path); }
+    }
+
+    public async Task Select(string name)
+    {
+        using var body = new StringContent(JsonSerializer.Serialize(new { name }), Encoding.UTF8, "application/json");
+        using var res = await api.PutAsync($"proxies/{Group}", body);
+        res.EnsureSuccessStatusCode();
+    }
+
+    public async Task<int> Latency()
+    {
+        using var res = await api.GetAsync($"proxies/{Group}/delay?timeout=5000&url={Uri.EscapeDataString(Probe)}");
+        res.EnsureSuccessStatusCode();
+        using var json = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
+        return json.RootElement.GetProperty("delay").GetInt32();
+    }
+
+    public static string Config(int proxy, int controller, string token, string provider, bool tun)
+    {
+        var config = new Dictionary<string, object>
+        {
+            ["mixed-port"] = proxy,
+            ["allow-lan"] = false,
+            ["bind-address"] = "127.0.0.1",
+            ["external-controller"] = $"127.0.0.1:{controller}",
+            ["secret"] = token,
+            ["mode"] = "rule",
+            ["log-level"] = "error",
+            ["ipv6"] = true,
+            ["profile"] = new Dictionary<string, object> { ["store-selected"] = false },
+            ["dns"] = new Dictionary<string, object>
+            {
+                ["enable"] = tun, ["ipv6"] = true, ["enhanced-mode"] = "fake-ip",
+                ["nameserver"] = new[] { "https://1.1.1.1/dns-query", "https://223.5.5.5/dns-query" }
+            },
+            ["proxy-providers"] = new Dictionary<string, object>
+            {
+                ["profile"] = new { type = "file", path = provider }
+            },
+            ["proxy-groups"] = new object[]
+            {
+                new { name = Group, type = "select", proxies = new[] { Automatic }, use = new[] { "profile" } },
+                new { name = Automatic, type = "url-test", use = new[] { "profile" }, url = Probe, interval = 600, tolerance = 50 }
+            },
+            ["rules"] = new[]
+            {
+                "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve", "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
+                "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve", "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
+                "IP-CIDR6,::1/128,DIRECT,no-resolve", "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
+                "MATCH,Tunnel"
+            }
+        };
+        if (tun)
+            config["tun"] = new Dictionary<string, object>
+            {
+                ["enable"] = true, ["stack"] = "mixed", ["auto-route"] = true,
+                ["auto-detect-interface"] = true, ["strict-route"] = true,
+                ["dns-hijack"] = new[] { "any:53", "tcp://any:53" }
+            };
+        return JsonSerializer.Serialize(config);
+    }
+
+    static int FreePort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    public void Dispose()
+    {
+        job.Dispose();
+        if (process is { HasExited: false })
+        {
+            try { process.Kill(entireProcessTree: true); process.WaitForExit(2000); }
+            catch (InvalidOperationException) { }
+        }
+        process?.Dispose();
+        api.Dispose();
+    }
+}
+
+internal sealed class TunnelException(string message) : Exception(message);

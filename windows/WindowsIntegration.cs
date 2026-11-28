@@ -1,0 +1,176 @@
+using System.Diagnostics;
+using System.ComponentModel;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+
+namespace PersonalTunnel;
+
+internal sealed class KillOnCloseJob : IDisposable
+{
+    readonly SafeFileHandle handle = CreateJobObject(IntPtr.Zero, null);
+    public KillOnCloseJob()
+    {
+        var details = new JobExtendedLimits();
+        details.Basic.LimitFlags = 0x2000;
+        if (handle.IsInvalid || !SetInformationJobObject(handle, 9, ref details, (uint)Marshal.SizeOf<JobExtendedLimits>()))
+        {
+            handle.Dispose();
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+    }
+
+    public void Add(Process process)
+    {
+        if (!AssignProcessToJobObject(handle, process.Handle)) throw new Win32Exception(Marshal.GetLastWin32Error());
+    }
+
+    public void Dispose() => handle.Dispose();
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct JobBasicLimits
+    {
+        public long PerProcessUserTime, PerJobUserTime;
+        public uint LimitFlags;
+        public UIntPtr MinimumWorkingSet, MaximumWorkingSet;
+        public uint ActiveProcessLimit;
+        public UIntPtr Affinity;
+        public uint PriorityClass, SchedulingClass;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct JobExtendedLimits
+    {
+        public JobBasicLimits Basic;
+        public ulong ReadOperations, WriteOperations, OtherOperations, ReadBytes, WriteBytes, OtherBytes;
+        public UIntPtr ProcessMemoryLimit, JobMemoryLimit, PeakProcessMemory, PeakJobMemory;
+    }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateJobObject(IntPtr security, string? name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetInformationJobObject(SafeFileHandle job, int info, ref JobExtendedLimits value, uint length);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
+}
+
+internal sealed class SystemProxy : IDisposable
+{
+    const string Key = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+    static string Recovery => Path.Combine(CoreSession.Home, "proxy-recovery.json");
+    readonly ProxyState state;
+
+    public SystemProxy(int port)
+    {
+        using var key = Open();
+        state = new ProxyState(key.GetValue("ProxyEnable") as int?, key.GetValue("ProxyServer") as string,
+            key.GetValue("ProxyOverride") as string, $"127.0.0.1:{port}");
+        File.WriteAllText(Recovery, JsonSerializer.Serialize(state));
+        try
+        {
+            key.SetValue("ProxyServer", state.Applied, RegistryValueKind.String);
+            key.SetValue("ProxyOverride", "<local>", RegistryValueKind.String);
+            key.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
+            Notify();
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
+    }
+
+    public static void Recover()
+    {
+        if (!File.Exists(Recovery)) return;
+        var saved = JsonSerializer.Deserialize<ProxyState>(File.ReadAllText(Recovery));
+        if (saved is not null) Restore(saved);
+    }
+
+    public void Dispose() => Restore(state);
+
+    static void Restore(ProxyState saved)
+    {
+        using var key = Open();
+        if (Equals(key.GetValue("ProxyServer"), saved.Applied))
+        {
+            Set(key, "ProxyEnable", saved.Enabled);
+            Set(key, "ProxyOverride", saved.Override);
+            Set(key, "ProxyServer", saved.Server);
+            Notify();
+        }
+        File.Delete(Recovery);
+    }
+
+    static RegistryKey Open() => Registry.CurrentUser.OpenSubKey(Key, writable: true)
+        ?? throw new TunnelException("无法打开 Windows 代理设置。");
+
+    static void Set(RegistryKey key, string name, object? value)
+    {
+        if (value is null) key.DeleteValue(name, throwOnMissingValue: false);
+        else key.SetValue(name, value, value is int ? RegistryValueKind.DWord : RegistryValueKind.String);
+    }
+
+    static void Notify()
+    {
+        InternetSetOption(IntPtr.Zero, 39, IntPtr.Zero, 0);
+        InternetSetOption(IntPtr.Zero, 37, IntPtr.Zero, 0);
+    }
+
+    record ProxyState(int? Enabled, string? Server, string? Override, string Applied);
+
+    [DllImport("wininet.dll", SetLastError = true)]
+    static extern bool InternetSetOption(IntPtr internet, int option, IntPtr buffer, int length);
+}
+
+internal static class SubscriptionStorage
+{
+    static string PathName => Path.Combine(CoreSession.Home, "subscription.dpapi");
+
+    public static string Load() => File.Exists(PathName)
+        ? Encoding.UTF8.GetString(Protect(File.ReadAllBytes(PathName), decrypt: true)) : "";
+
+    public static void Save(string value)
+    {
+        var temp = PathName + ".tmp";
+        File.WriteAllBytes(temp, Protect(Encoding.UTF8.GetBytes(value), decrypt: false));
+        File.Move(temp, PathName, overwrite: true);
+    }
+
+    public static void Clear() => File.Delete(PathName);
+
+    static byte[] Protect(byte[] data, bool decrypt)
+    {
+        var pin = GCHandle.Alloc(data, GCHandleType.Pinned);
+        var input = new Blob { Length = data.Length, Data = pin.AddrOfPinnedObject() };
+        try
+        {
+            Blob output;
+            bool ok = decrypt
+                ? CryptUnprotectData(ref input, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 1, out output)
+                : CryptProtectData(ref input, null, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, 1, out output);
+            if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error());
+            try
+            {
+                var bytes = new byte[output.Length];
+                Marshal.Copy(output.Data, bytes, 0, bytes.Length);
+                return bytes;
+            }
+            finally { LocalFree(output.Data); }
+        }
+        finally { pin.Free(); }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Blob { public int Length; public IntPtr Data; }
+
+    [DllImport("crypt32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CryptProtectData(ref Blob input, string? description, IntPtr entropy, IntPtr reserved, IntPtr prompt, uint flags, out Blob output);
+    [DllImport("crypt32.dll", SetLastError = true)]
+    static extern bool CryptUnprotectData(ref Blob input, IntPtr description, IntPtr entropy, IntPtr reserved, IntPtr prompt, uint flags, out Blob output);
+    [DllImport("kernel32.dll")]
+    static extern IntPtr LocalFree(IntPtr ptr);
+}

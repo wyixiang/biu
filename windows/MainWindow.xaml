@@ -1,0 +1,53 @@
+<Window x:Class="PersonalTunnel.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="私用隧道" Width="560" Height="570" MinWidth="470" MinHeight="545"
+        WindowStartupLocation="CenterScreen" Background="#EAF1EF" FontFamily="Microsoft YaHei UI"
+        Closing="OnClosing">
+  <Window.Resources>
+    <Style TargetType="TextBlock">
+      <Setter Property="Foreground" Value="#193F3B"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style TargetType="Button">
+      <Setter Property="Margin" Value="0,0,9,0"/>
+      <Setter Property="Padding" Value="14,7"/>
+      <Setter Property="MinHeight" Value="35"/>
+      <Setter Property="Foreground" Value="#133C34"/>
+      <Setter Property="Background" Value="#D6E8DF"/>
+      <Setter Property="BorderBrush" Value="#CADBD2"/>
+    </Style>
+  </Window.Resources>
+  <ScrollViewer VerticalScrollBarVisibility="Auto">
+    <StackPanel Margin="30,25">
+      <TextBlock FontSize="29" FontWeight="Bold" Text="私用隧道"/>
+      <TextBlock Margin="0,6,0,20" Text="Mihomo · ClashMeta 订阅"/>
+      <Border Background="#FFFFFF" CornerRadius="12" Padding="17" Margin="0,0,0,12">
+        <StackPanel>
+          <TextBlock FontWeight="SemiBold" Text="站点识别码或订阅链接"/>
+          <TextBlock Margin="0,5,0,0" Foreground="#526A63" Text="输入 youtu 登录悠兔，也可粘贴 HTTPS 订阅链接。"/>
+          <PasswordBox x:Name="Subscription" Margin="0,8,0,10" Padding="7" AutomationProperties.Name="站点识别码或订阅链接"/>
+          <WrapPanel>
+            <Button x:Name="Import" Content="下一步 / 更新" Click="ImportClick"/>
+            <Button x:Name="Local" Content="导入 YAML" Click="LocalClick"/>
+          </WrapPanel>
+          <TextBlock x:Name="ProfileStatus" Margin="0,9,0,0" Foreground="#526A63"/>
+        </StackPanel>
+      </Border>
+      <Border Background="#FFFFFF" CornerRadius="12" Padding="17">
+        <StackPanel>
+          <TextBlock FontWeight="SemiBold" Text="连接与节点"/>
+          <ComboBox x:Name="Nodes" Margin="0,8,0,10" MinHeight="32" SelectionChanged="NodeChanged" AutomationProperties.Name="节点"/>
+          <CheckBox x:Name="UseTun" Content="接管全系统流量（TUN，需要管理员权限）" Margin="0,0,0,12"/>
+          <WrapPanel>
+            <Button x:Name="Connect" Content="连接" FontWeight="SemiBold" Click="ConnectClick"/>
+            <Button x:Name="Disconnect" Content="断开" Click="DisconnectClick"/>
+            <Button x:Name="Delay" Content="测当前节点延迟" Click="DelayClick"/>
+          </WrapPanel>
+          <TextBlock x:Name="Status" Margin="0,12,0,0" Text="已断开"/>
+        </StackPanel>
+      </Border>
+      <TextBlock Margin="0,12,0,0" Foreground="#526A63" Text="系统代理模式适用于遵循 Windows 代理设置的应用。关闭窗口会断开连接。"/>
+    </StackPanel>
+  </ScrollViewer>
+</Window>
