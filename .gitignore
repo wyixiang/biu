@@ -1,0 +1,29 @@
+# Build outputs and dependencies
+[Bb]in/
+[Oo]bj/
+build/
+out/
+.gradle/
+.vs/
+/releases/
+*.aar
+*.apk
+*.dll
+*.exe
+*.gz
+*.zip
+
+# Local application and signing data
+.env
+.env.*
+*.user
+*.jks
+*.keystore
+*.pfx
+*.p12
+*.dpapi
+*.log
+local.properties
+nodes.yaml
+profiles/
+subscriptions/
