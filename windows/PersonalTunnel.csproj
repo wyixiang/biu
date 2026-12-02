@@ -11,6 +11,7 @@
   <ItemGroup>
     <Resource Include="Assets/PersonalTunnel.ico" />
     <Content Include="Assets/Rules/loyalsoldier.zip;Assets/Rules/LICENSE.txt;Assets/Rules/SOURCE.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Compile Remove="cli/**/*.cs" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3800.47" />
   </ItemGroup>
 </Project>
