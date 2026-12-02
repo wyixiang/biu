@@ -16,11 +16,14 @@ internal sealed class CoreSession : IDisposable
     public const int MaxProfile = 4 * 1024 * 1024;
     public const string Group = "Tunnel";
     public const string Automatic = "Automatic";
+    // Some providers encode account notices as placeholder proxies in the subscription.
+    internal const string ProviderNotice = @"^(剩余流量\s*[:：]|距离下次重置剩余\s*[:：]|套餐到期\s*[:：]|官网\s*[:：]?\s*[a-zA-Z0-9-]+\.)";
     const string Probe = "https://www.gstatic.com/generate_204";
     public const string Agent = "Clash.Meta/1.19.34";
     public static readonly string Home = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PersonalTunnel");
     public static readonly string Provider = Path.Combine(Home, "nodes.yaml");
+    public static readonly string PendingProvider = Path.Combine(Home, "nodes-next.yaml");
     public static readonly string Core = Path.Combine(AppContext.BaseDirectory, "mihomo.exe");
     public static readonly string Choice = Path.Combine(Home, "node.txt");
     readonly string secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
@@ -33,7 +36,7 @@ internal sealed class CoreSession : IDisposable
     public int ProxyPort { get; private set; }
     public bool Active => process is { HasExited: false };
 
-    public static async Task<byte[]> Download(string raw)
+    public static async Task<SubscriptionProfile> Download(string raw)
     {
         if (!Uri.TryCreate(raw.Trim(), UriKind.Absolute, out var url) ||
             url.Scheme != Uri.UriSchemeHttps || !string.IsNullOrEmpty(url.UserInfo))
@@ -60,7 +63,10 @@ internal sealed class CoreSession : IDisposable
                 if (res.Content.Headers.ContentLength > MaxProfile)
                     throw new TunnelException("订阅文件超过 4 MB。");
                 await using var stream = await res.Content.ReadAsStreamAsync(timeout.Token);
-                return await ReadProfile(stream, timeout.Token);
+                var data = await ReadProfile(stream, timeout.Token);
+                var headers = res.Headers.TryGetValues("Subscription-Userinfo", out var fields) ? fields : [];
+                return new(data, Quota.Parse(data, headers, DateTimeOffset.UtcNow), Quota.SourceId(raw),
+                    ProfileDetails.DownloadName(res));
             }
         }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
@@ -85,17 +91,35 @@ internal sealed class CoreSession : IDisposable
         return output.ToArray();
     }
 
-    public static async Task<int> Import(byte[] data)
+    static string QuotaCache => Path.Combine(Home, "subscription-info.json");
+    static string LatestProfile => File.Exists(PendingProvider) ? PendingProvider : Provider;
+    public static SubscriptionQuota? LoadQuota() => LoadQuota(SubscriptionStorage.Load());
+    public static SubscriptionQuota? LoadQuota(string? sourceUrl) => Quota.Load(LatestProfile, QuotaCache, sourceUrl);
+    public static SubscriptionInfo? InspectProfile(string? sourceUrl) => Quota.Inspect(LatestProfile, QuotaCache, sourceUrl);
+
+    public static void SaveRefreshedQuota(string sourceUrl, SubscriptionQuota quota)
     {
+        if (sourceUrl == SubscriptionStorage.Load()) Quota.Refresh(LatestProfile, QuotaCache, sourceUrl, quota);
+    }
+
+    public static Task<int> Import(byte[] data, Action saveSubscription, string? destination = null) =>
+        Import(new SubscriptionProfile(data, Quota.Parse(data, [], DateTimeOffset.UtcNow)), saveSubscription, destination);
+
+    public static async Task<int> Import(SubscriptionProfile profile, Action saveSubscription, string? destination = null)
+    {
+        destination ??= Provider;
         Directory.CreateDirectory(Home);
         var file = Path.Combine(Home, "import-" + Guid.NewGuid().ToString("N") + ".yaml");
-        await File.WriteAllBytesAsync(file, data);
         try
         {
+            await File.WriteAllBytesAsync(file, profile.Data);
             using var test = new CoreSession();
             var names = await test.Start(tun: false, file);
-            File.Move(file, Provider, overwrite: true);
-            return names.Length - 1;
+            int count = names.Length - 1;
+            var profileId = Convert.ToHexString(SHA256.HashData(profile.Data));
+            Quota.Replace(file, destination, () => Quota.Save(QuotaCache, profile.SourceId, profileId,
+                profile.Quota, profile.Title, count, DateTimeOffset.UtcNow, saveSubscription));
+            return count;
         }
         finally { File.Delete(file); }
     }

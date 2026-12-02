@@ -80,8 +80,7 @@ public partial class MainWindow : Window
     async Task ImportSubscription(string url)
     {
         Status.Text = "正在下载并校验订阅…";
-        int count = await CoreSession.Import(await CoreSession.Download(url));
-        SubscriptionStorage.Save(url);
+        int count = await CoreSession.Import(await CoreSession.Download(url), () => SubscriptionStorage.Save(url));
         Subscription.Password = url;
         Status.Text = $"已导入 {count} 个节点。";
     }
@@ -93,8 +92,7 @@ public partial class MainWindow : Window
         await Run(async () =>
         {
             await using var stream = File.OpenRead(file.FileName);
-            int count = await CoreSession.Import(await CoreSession.ReadProfile(stream));
-            SubscriptionStorage.Clear();
+            int count = await CoreSession.Import(await CoreSession.ReadProfile(stream), SubscriptionStorage.Clear);
             Subscription.Clear();
             Status.Text = $"已导入 {count} 个节点。";
         }, "无法读取该配置文件。");
