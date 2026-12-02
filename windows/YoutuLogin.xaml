@@ -7,7 +7,7 @@
   <DockPanel Background="#EAF1EF">
     <Border DockPanel.Dock="Top" Padding="16,11" Background="#EAF1EF">
       <TextBlock x:Name="Instructions" TextWrapping="Wrap"
-        Text="在 youtu1.xyz 登录。进入首页后，在「订阅与导入」的电脑软件选项卡点 ClashMeta 的「一键导入」。"/>
+        Text="在悠兔官网输入邮箱和密码，登录成功后会自动导入订阅。也可在首页的「订阅与导入」选择电脑软件，点 ClashMeta 的「一键导入」。"/>
     </Border>
     <wv:WebView2 x:Name="Browser"/>
   </DockPanel>

@@ -4,7 +4,7 @@ Windows 和 Android 共用 Mihomo v1.19.34 内核。两端支持 ClashMeta HTTPS
 
 ## 开始使用
 
-1. 在「站点识别码或订阅链接」输入 `youtu`，点「下一步 / 更新」，在打开的悠兔官网窗口登录。登录后进入首页，在「订阅与导入」选择电脑软件，点 ClashMeta 的「一键导入」。工具接收官网发送的链接并校验节点。
+1. 在「站点识别码或订阅链接」输入 `youtu`，继续并在悠兔官网窗口登录。Windows 版会在官网首页生成订阅时自动接收并校验节点。也可以在官网「订阅与导入」中选择电脑软件，点 ClashMeta 的「一键导入」。Android 使用官网的「一键导入」。
 2. 也可粘贴面板提供的 ClashMeta HTTPS 订阅链接，或者通过「导入 YAML」打开本地配置。工具读取 YAML 中的 `proxies` 节点，使用内置分流规则。
 3. 导入后连接，再选择「自动选择」或指定节点。局域网地址直连，其余流量走选中的代理。
 
@@ -22,7 +22,7 @@ Windows 和 Android 共用 Mihomo v1.19.34 内核。两端支持 ClashMeta HTTPS
 
 订阅地址在本机由 Windows DPAPI 或 Android Keystore 加密保存，后续可直接更新。登录表单由悠兔官网提供，私用隧道接收官网交出的订阅链接。节点 YAML 保存在应用数据目录。测速目标为 `www.gstatic.com`。
 
-Windows 工程已通过编译，Android APK 已编译并签名。官网的一键导入链接格式已通过测试。新版内嵌浏览器的真实账号登录与回传仍待验证。
+Windows 工程已通过编译，Android APK 已编译并签名。Windows 官方登录窗口的自动导入、关闭取消和一键导入回调已在真实 WebView2 上用合成页面验证。
 
 ## 源码构建
 
