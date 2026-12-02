@@ -1,0 +1,667 @@
+using System.IO;
+using System.Security.Principal;
+
+namespace PersonalTunnel;
+
+internal sealed class TunnelController : IDisposable
+{
+    CoreSession? session;
+    SystemProxy? systemProxy;
+    readonly NodeOptimizer optimizer = new();
+    readonly NodeFailureTracker failures = new();
+    string? activeSubscription;
+    string? healthUpdateNotice;
+    bool CanRefreshActiveSubscription => !string.IsNullOrEmpty(activeSubscription) && activeSubscription == Subscription;
+    internal string[]? LoadedIkerRules => session?.LoadedIkerRules;
+    readonly LatencyReportRunner latencyReports = new();
+    CancellationTokenSource? nodeProbe;
+    CancellationTokenSource? trafficReader;
+    string? automaticMember;
+    DateTimeOffset nextMemberRead;
+    bool readingMember;
+    DateTimeOffset nextNodeCheck;
+    DateTimeOffset? lastNodeCheck;
+    NodeMeasurement[] nodeQuality = [];
+    string[] nodes = [];
+    string? selectedNode;
+    string? activeNode;
+    string? mode;
+    static string RoutingModePath => Path.Combine(CoreSession.Home, "routing-mode.txt");
+    string routingMode = "ikerRule";
+    SubscriptionQuota? quota;
+    SubscriptionInfo? profileInfo;
+    DateTimeOffset nextQuotaCheck;
+    int profileVersion;
+    Task<CommandResult>? pendingQuota;
+
+    public string Subscription { get; private set; } = "";
+    public string Message { get; private set; } = "已断开";
+    public TunnelState State
+    {
+        get
+        {
+            bool loaded = File.Exists(CoreSession.Provider) || File.Exists(CoreSession.PendingProvider);
+            bool connected = session?.Active == true;
+            return new(loaded, connected, connected ? mode : null, connected ? selectedNode : null,
+                connected ? nodes : [], connected ? session?.ProxyPort : null, Busy,
+                RoutingLog.DirectoryPath, RoutingRules.OverridePath, optimizer.Region,
+                connected && routingMode != "direct" && activeNode != CoreSession.Blocked
+                    ? (activeNode == CoreSession.Automatic ? automaticMember : activeNode) : null,
+                lastNodeCheck, nodeQuality, DownloadBytesPerSecond, UploadBytesPerSecond, quota, routingMode, profileInfo,
+                connected && routingMode != "direct" ? nextNodeCheck : null, nodeProbe is not null, healthUpdateNotice);
+        }
+    }
+    public bool Busy { get; private set; }
+    public LatencyReport? Report => latencyReports.Current;
+    public LatencyReport? LastCompletedReport => latencyReports.LastCompleted;
+    public event Action? ReportChanged
+    {
+        add => latencyReports.Changed += value;
+        remove => latencyReports.Changed -= value;
+    }
+    public event Action? Changed;
+    public event Action? TrafficChanged;
+    public event Action? ScheduleTick;
+    public long? DownloadBytesPerSecond { get; private set; }
+    public long? UploadBytesPerSecond { get; private set; }
+
+    public TunnelController()
+    {
+        try
+        {
+            SystemProxy.Recover();
+            if (File.Exists(RoutingModePath))
+            {
+                var saved = File.ReadAllText(RoutingModePath).Trim();
+                if (saved is "global" or "rules" or "direct") routingMode = saved;
+            }
+            Subscription = SubscriptionStorage.Load();
+            ReadProfileInfo();
+        }
+        catch { Message = "无法恢复上次设置，可重新导入订阅。"; }
+    }
+
+    public Task<CommandResult> Execute(CommandRequest request) => request.Command switch
+    {
+        "status" or "nodes" => Task.FromResult(Result(true, Message)),
+        "import-url" when request.Argument is { } url => Run("正在下载并校验订阅…",
+            () => ImportSubscription(url), "导入失败，请检查内核文件和订阅地址。"),
+        "update" => Run("正在更新订阅…", () => ImportSubscription(Subscription),
+            "更新失败，请检查内核文件和订阅地址。"),
+        "refresh-quota" => RefreshQuota(),
+        "subscription-period" when request.Argument is "year/month" or "month/month" =>
+            Run("正在保存订阅周期…", () =>
+            {
+                ProfileDetails.SetPeriods(Subscription, request.Argument.Split('/')[0], "month");
+                profileInfo = ProfileDetails.WithPeriods(profileInfo, Subscription);
+                return Task.FromResult(Result(true, "订阅周期已保存。"));
+            }, "无法保存订阅周期。"),
+        "routing-mode" when request.Argument is null => Task.FromResult(Result(true, routingMode)),
+        "routing-mode" when request.Argument is "ikerRule" or "rules" or "global" or "direct" =>
+            Run("正在切换分流策略…", () => SetRoutingMode(request.Argument), "切换分流策略失败。"),
+        "import-yaml" when request.Argument is { } path => Run("正在校验 YAML…",
+            () => ImportYaml(path), "无法读取该配置文件。"),
+        "connect" when request.Argument is "proxy" or "tun" => Run("正在启动 Mihomo…",
+            () => Connect(request.Argument), "连接失败，请检查是否已有其他代理客户端正在运行。"),
+        "disconnect" => Run("正在断开…", () => { Stop(); return Task.FromResult(Result(true, "已断开")); },
+            "断开时无法恢复 Windows 代理设置。"),
+        "select" when request.Argument is { } node => Run("正在切换节点…",
+            () => Select(node), "切换节点失败。"),
+        "delay" => Run("正在测速…", Delay, "测速失败或超时，请尝试其他节点。"),
+        "latency-start" => Task.FromResult(StartLatencyReport()),
+        "latency-status" => Task.FromResult(Result(true, Report is null ? "还没有测速记录。" : "节点测速结果。") with { Report = Report }),
+        "latency-cancel" => Task.FromResult(CancelLatencyReport()),
+        "list-rules" when request.Argument is "rules" or "overrides" => Task.FromResult(ListRules(request.Argument)),
+        "check-rules" => Run("正在校验分流规则…", () => CheckRules(request.Argument), "无法校验分流规则。"),
+        "auto-region" when request.Argument is null => Task.FromResult(Result(true, $"自动选择地区 · {optimizer.Region}")),
+        "auto-region" when request.Argument is "any" or "japan" or "us" => Run("正在应用自动选区…",
+            () => SetRegion(request.Argument), "无法保存自动选区。"),
+        _ => Task.FromResult(Result(false, "无法识别命令或参数。"))
+    };
+
+    public CommandResult Result(bool ok, string message) => new(ok, message, State);
+
+    async Task<CommandResult> Run(string progress, Func<Task<CommandResult>> operation, string fallback)
+    {
+        if (Busy) return Result(false, "正在执行其他操作，请稍后再试。");
+
+        Busy = true;
+        Message = progress;
+        Changed?.Invoke();
+        CommandResult result;
+        try { result = await operation(); }
+        catch (TunnelException ex) { result = Result(false, ex.Message); }
+        catch (Exception) { result = Result(false, fallback); }
+        finally { Busy = false; }
+        Message = result.Message;
+        Changed?.Invoke();
+        return result with { State = State };
+    }
+
+    string ImportDestination => session?.Active == true || File.Exists(CoreSession.PendingProvider)
+        ? CoreSession.PendingProvider : CoreSession.Provider;
+
+    CommandResult Imported(int count) => Result(true, session?.Active == true
+        ? $"已保存 {count} 个节点，下次连接时生效。" : $"已导入 {count} 个节点。") with { ImportedNodes = count };
+
+    async Task<CommandResult> ImportSubscription(string url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) throw new TunnelException("没有保存 HTTPS 订阅，请先导入。");
+        url = url.Trim();
+        int count = await CoreSession.Import(await CoreSession.Download(url), () => SubscriptionStorage.Save(url), ImportDestination);
+        Subscription = url;
+        ReadProfileInfo();
+        return Imported(count);
+    }
+
+    async Task<CommandResult> ImportYaml(string path)
+    {
+        await using var stream = File.OpenRead(path);
+        int count = await CoreSession.Import(await CoreSession.ReadProfile(stream), SubscriptionStorage.Clear, ImportDestination);
+        Subscription = "";
+        ReadProfileInfo();
+        return Imported(count);
+    }
+
+    void ReadProfileInfo()
+    {
+        profileVersion++;
+        failures.Bind(Subscription);
+        if (session is null) ReadReportProfile();
+        quota = CoreSession.LoadQuota(Subscription);
+        profileInfo = ProfileDetails.WithPeriods(CoreSession.InspectProfile(Subscription), Subscription);
+        nextQuotaCheck = quota is null ? DateTimeOffset.MinValue : quota.UpdatedAt.AddMinutes(30);
+    }
+
+    void ReadReportProfile()
+    {
+        var path = File.Exists(CoreSession.PendingProvider) ? CoreSession.PendingProvider : CoreSession.Provider;
+        latencyReports.UseProfile(LatencyReportStore.ProfileId(path, Subscription));
+    }
+
+    Task<CommandResult> RefreshQuota()
+    {
+        if (Subscription.Length == 0)
+            return Task.FromResult(Result(false, "仅在线订阅支持向服务商刷新余量。"));
+        if (pendingQuota is not { IsCompleted: false })
+            pendingQuota = FetchQuota(Subscription, profileVersion);
+        return pendingQuota;
+    }
+
+    async Task<CommandResult> FetchQuota(string url, int version)
+    {
+        nextQuotaCheck = DateTimeOffset.Now.AddMinutes(5);
+        try
+        {
+            var download = await CoreSession.Download(url);
+            if (version != profileVersion) return Result(false, "订阅已更换，请刷新当前订阅。");
+            if (download.Quota is not { } current) return Result(false, "服务商未返回流量信息。");
+            CoreSession.SaveRefreshedQuota(url, current);
+            quota = current;
+            nextQuotaCheck = DateTimeOffset.Now.AddMinutes(30);
+            Changed?.Invoke();
+            return Result(true, "订阅余量已更新。");
+        }
+        catch (Exception)
+        {
+            return Result(false, "暂时无法更新订阅余量，请稍后重试。");
+        }
+    }
+
+    async Task<CommandResult> SetRoutingMode(string next)
+    {
+        if (routingMode == next) return Result(true, $"分流策略已设为 {next}。");
+        var current = session;
+        try
+        {
+            if (current is { Active: true }) await current.SetRoutingMode(next);
+            Directory.CreateDirectory(CoreSession.Home);
+            string temporary = RoutingModePath + ".tmp";
+            File.WriteAllText(temporary, next);
+            File.Move(temporary, RoutingModePath, overwrite: true);
+        }
+        catch
+        {
+            if (current is { Active: true })
+            {
+                try { await current.SetRoutingMode(routingMode); }
+                catch
+                {
+                    Stop();
+                    throw new TunnelException("切换失败且内核无法恢复原策略，已断开连接。");
+                }
+            }
+            throw;
+        }
+        routingMode = next;
+        if (next == "direct") CancelNodeProbe();
+        return Result(true, $"分流策略已设为 {next}。");
+    }
+
+    async Task<CommandResult> Connect(string requestedMode)
+    {
+        if (session?.Active == true)
+        {
+            if (mode == requestedMode) return Result(true, ConnectedMessage());
+            throw new TunnelException("请先断开连接再切换模式。");
+        }
+
+        bool tun = requestedMode == "tun";
+        if (tun && !IsAdministrator())
+            throw new TunnelException("TUN 需要管理员权限。请退出当前进程，再从管理员终端连接。");
+
+        Stop();
+        var candidate = new CoreSession();
+        try
+        {
+            if (File.Exists(CoreSession.PendingProvider))
+                File.Move(CoreSession.PendingProvider, CoreSession.Provider, overwrite: true);
+            var available = await candidate.Start(tun, CoreSession.Provider);
+            var saved = File.Exists(CoreSession.Choice) ? File.ReadAllText(CoreSession.Choice) : "";
+            var node = available.Contains(saved) ? saved : available[0];
+            var actual = node == CoreSession.Automatic ? optimizer.InitialNode(available, DateTimeOffset.Now) : node;
+            await candidate.Select(actual);
+            await candidate.SetRoutingMode(routingMode);
+            systemProxy = tun ? null : new SystemProxy(candidate.ProxyPort);
+            session = candidate;
+            activeSubscription = Subscription;
+            mode = requestedMode;
+            nodes = available;
+            selectedNode = node;
+            activeNode = actual;
+            _ = MonitorTraffic(candidate);
+            nextNodeCheck = DateTimeOffset.Now.AddSeconds(3);
+            return Result(true, ConnectedMessage());
+        }
+        catch
+        {
+            candidate.Dispose();
+            throw;
+        }
+    }
+
+    string RegionUnavailable() => $"没有可用的{NodeOptimizer.RegionName(optimizer.Region)}节点，代理流量已暂停。";
+
+    string ConnectedMessage() => activeNode == CoreSession.Blocked && routingMode != "direct" ? RegionUnavailable()
+        : mode == "tun" ? "已连接 · TUN" : "已连接 · Windows 系统代理";
+
+    CoreSession RequireConnection() => session is { Active: true } active
+        ? active : throw new TunnelException("请先连接。");
+
+    async Task<CommandResult> Select(string node)
+    {
+        var active = RequireConnection();
+        if (!nodes.Contains(node)) throw new TunnelException("未找到该节点，请用 nodes 查看节点名称。");
+        var actual = node == CoreSession.Automatic ? optimizer.InitialNode(nodes, DateTimeOffset.Now) : node;
+        if (optimizer.Region != "any" && (node == CoreSession.Automatic) != (selectedNode == CoreSession.Automatic))
+            latencyReports.Cancel("节点选择范围已更改，测速已取消。");
+        CancelNodeProbe();
+        if (node == CoreSession.Automatic && optimizer.Region != "any" && selectedNode != CoreSession.Automatic)
+        {
+            try
+            {
+                await active.BlockTunnelConnections();
+                if (actual != CoreSession.Blocked) await active.Select(actual);
+            }
+            catch
+            {
+                Stop();
+                throw new TunnelException("无法应用自动选区，已断开连接。");
+            }
+        }
+        else await active.Select(actual);
+        selectedNode = node;
+        activeNode = actual;
+        automaticMember = null;
+        nodeQuality = [];
+        lastNodeCheck = null;
+        nextNodeCheck = DateTimeOffset.Now.AddSeconds(3);
+        try { File.WriteAllText(CoreSession.Choice, node); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return Result(false, "已切换节点，但无法保存选择。");
+        }
+        return Result(true, actual == CoreSession.Blocked ? RegionUnavailable()
+            : $"当前节点 · {(node == CoreSession.Automatic ? "自动选择" : node)}");
+    }
+
+    async Task<CommandResult> Delay()
+    {
+        if (routingMode == "direct") throw new TunnelException("直连策略没有代理节点可测速。");
+        var active = RequireConnection();
+        if (activeNode == CoreSession.Blocked) throw new TunnelException(RegionUnavailable());
+        string? node = activeNode == CoreSession.Automatic ? await active.AutomaticMember(default) : activeNode;
+        if (node is null || !nodes.Contains(node)) throw new TunnelException("尚未选中实际节点。");
+        int? latency = await NodeOptimizer.ReadDelay(active, node, default, manual: true);
+        bool retry = !latency.HasValue && CanRefreshActiveSubscription;
+        if (retry) latency = await NodeOptimizer.ReadDelay(active, node, default, manual: true);
+        ObserveNodeHealth([(node, latency.HasValue, retry && !latency.HasValue)]);
+        if (!latency.HasValue) throw new TunnelException("当前节点延迟测试失败或超时。");
+        return Result(true, $"当前节点延迟 · {latency} ms") with { LatencyMs = latency };
+    }
+
+    async Task<string?> CaptureMeasurementNode(CoreSession current)
+    {
+        if (current != session || routingMode == "direct" || activeNode == CoreSession.Blocked) return null;
+        string? known = State.ActiveNode;
+        if (activeNode != CoreSession.Automatic || known is not null) return known;
+        try
+        {
+            var member = await current.AutomaticMember(default);
+            if (current != session || activeNode != CoreSession.Automatic || member is null or CoreSession.Automatic or CoreSession.Blocked ||
+                !nodes.Contains(member)) return null;
+            automaticMember ??= member;
+            return member;
+        }
+        catch (Exception) { return null; }
+    }
+
+    CommandResult StartLatencyReport()
+    {
+        if (latencyReports.IsRunning) return Result(true, "本轮测速已在进行。") with { Report = Report };
+        if (Busy) return Result(false, "正在执行其他操作，请稍后再试。");
+        if (session is not { Active: true } current) return Result(false, "请先连接再测速。");
+        bool automaticAtStart = selectedNode == CoreSession.Automatic;
+        string region = automaticAtStart ? optimizer.Region : "any";
+        var candidates = nodes.Where(name => name is not (CoreSession.Automatic or CoreSession.Blocked) &&
+            (region == "any" || optimizer.Matches(name))).Distinct(StringComparer.Ordinal).ToArray();
+        if (candidates.Length == 0) return Result(false, "当前范围内没有可测速的节点。");
+        CancelNodeProbe();
+        int version = profileVersion;
+        latencyReports.Start(candidates, region, CaptureMeasurementNode(current), node => current.ProbeLatency(node, default, manual: true),
+            async (node, token) => await NodeOptimizer.DownloadSpeed(await current.SelectReportProbe(node, token), token),
+            () => current == session && current.Active, CanRefreshActiveSubscription ? results =>
+            {
+                if (session == current && profileVersion == version && CanRefreshActiveSubscription)
+                    ObserveNodeHealth(results);
+            } : null, (samples, active) =>
+            {
+                if (automaticAtStart && session == current && profileVersion == version) ObserveManualPerformance(samples, active);
+            });
+        return Result(true, $"正在测试 {candidates.Length} 个节点。") with { Report = Report };
+    }
+
+    CommandResult CancelLatencyReport()
+    {
+        bool running = latencyReports.IsRunning;
+        latencyReports.Cancel();
+        return Result(true, running ? "已取消本轮测速。" : "当前没有进行中的测速。") with { Report = Report };
+    }
+
+    async Task<CommandResult> CheckRules(string? path)
+    {
+        await CoreSession.CheckRules(path);
+        return Result(true, "分流规则已通过 Mihomo 校验。");
+    }
+
+    CommandResult ListRules(string source)
+    {
+        try
+        {
+            var lines = RoutingRules.ReadForDisplay(routingMode, source, LoadedIkerRules).ToArray();
+            return Result(true, $"共 {lines.Length} 行。") with { Rules = lines };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TunnelException)
+        {
+            return Result(false, ex is TunnelException ? ex.Message : "无法读取规则文件。");
+        }
+    }
+
+    public void CheckCore()
+    {
+        ScheduleTick?.Invoke();
+        if (Subscription.Length != 0 && DateTimeOffset.Now >= nextQuotaCheck && !Busy) _ = RefreshQuota();
+        if (Busy) return;
+        if (session is { Active: false })
+        {
+            try { Stop(); Message = "内核已退出。"; }
+            catch { Message = "内核已退出，无法恢复 Windows 代理设置。"; }
+            Changed?.Invoke();
+        }
+        if (CanRefreshActiveSubscription && session is { Active: true } && !latencyReports.IsRunning &&
+            nodeProbe is null && failures.Pending && failures.TryBegin(DateTimeOffset.Now))
+        {
+            _ = RefreshAfterNodeFailure();
+            return;
+        }
+        if (routingMode != "direct" && session is { Active: true } current && activeNode is { } currentNode)
+        {
+            var now = DateTimeOffset.Now;
+            if (currentNode == CoreSession.Automatic && !readingMember && now >= nextMemberRead)
+                _ = ReadAutomaticMember(current);
+            if (!latencyReports.IsRunning && nodeProbe is null && now >= nextNodeCheck) _ = OptimizeNodes(current, currentNode);
+        }
+    }
+
+    async Task ReadAutomaticMember(CoreSession current)
+    {
+        readingMember = true;
+        nextMemberRead = DateTimeOffset.Now.AddSeconds(10);
+        string? result = null;
+        try { result = await current.AutomaticMember(CancellationToken.None); }
+        catch (Exception) { }
+        finally { readingMember = false; }
+        if (session != current || activeNode != CoreSession.Automatic || automaticMember == result) return;
+        automaticMember = result;
+        Changed?.Invoke();
+    }
+
+    async Task MonitorTraffic(CoreSession current)
+    {
+        using var stop = new CancellationTokenSource();
+        trafficReader = stop;
+        try
+        {
+            while (!stop.IsCancellationRequested && session == current)
+            {
+                try
+                {
+                    await current.ReadTraffic((down, up) =>
+                    {
+                        if (session != current || stop.IsCancellationRequested) return;
+                        DownloadBytesPerSecond = down;
+                        UploadBytesPerSecond = up;
+                        TrafficChanged?.Invoke();
+                    }, stop.Token);
+                }
+                catch (Exception) when (!stop.IsCancellationRequested)
+                {
+                    if (session != current) return;
+                    DownloadBytesPerSecond = UploadBytesPerSecond = null;
+                    TrafficChanged?.Invoke();
+                    await Task.Delay(3000, stop.Token);
+                }
+            }
+        }
+        catch (Exception) when (stop.IsCancellationRequested) { }
+        finally { if (trafficReader == stop) trafficReader = null; }
+    }
+
+    async Task<CommandResult> SetRegion(string region)
+    {
+        if (optimizer.Region != region)
+        {
+            if (selectedNode == CoreSession.Automatic) latencyReports.Cancel("自动选择地区已更改，测速已取消。");
+            CancelNodeProbe();
+            if (selectedNode == CoreSession.Automatic && session is { Active: true } current)
+            {
+                try
+                {
+                    // Stop new proxy requests and retire streams opened under the previous selection.
+                    await current.BlockTunnelConnections();
+                    optimizer.SetRegion(region);
+                    var actual = optimizer.InitialNode(nodes, DateTimeOffset.Now);
+                    if (actual != CoreSession.Blocked) await current.Select(actual);
+                    activeNode = actual;
+                    automaticMember = null;
+                }
+                catch
+                {
+                    Stop();
+                    throw new TunnelException("无法应用自动选区，已断开连接。");
+                }
+            }
+            else optimizer.SetRegion(region);
+            nodeQuality = [];
+            lastNodeCheck = null;
+            nextNodeCheck = DateTimeOffset.Now;
+        }
+        return Result(true, activeNode == CoreSession.Blocked && routingMode != "direct" ? RegionUnavailable()
+            : $"自动选择地区 · {NodeOptimizer.RegionName(region)}");
+    }
+
+    async Task OptimizeNodes(CoreSession current, string currentNode)
+    {
+        using var pending = new CancellationTokenSource();
+        nodeProbe = pending;
+        try
+        {
+            bool automatic = selectedNode == CoreSession.Automatic;
+            bool confirm = CanRefreshActiveSubscription;
+            int version = profileVersion;
+            string? measuredMember = await CaptureMeasurementNode(current);
+            var samples = automatic
+                ? await optimizer.Measure(current, nodes, measuredMember, pending.Token, confirmFailures: confirm)
+                : await optimizer.Measure(current, [currentNode], measuredMember, pending.Token, restrictRegion: false, confirmFailures: confirm);
+            if (pending.IsCancellationRequested || session != current || !current.Active || activeNode != currentNode)
+                return;
+            if (Busy)
+            {
+                nextNodeCheck = DateTimeOffset.Now.AddMinutes(1);
+                return;
+            }
+
+            var now = DateTimeOffset.Now;
+            if (confirm && version == profileVersion)
+                ObserveNodeHealth(samples.Select(s => (s.Name, s.LatencyMs.HasValue, !s.LatencyMs.HasValue)).ToArray());
+            nodeQuality = samples;
+            lastNodeCheck = now;
+            Changed?.Invoke();
+            if (!automatic)
+            {
+                nextNodeCheck = now.AddMinutes(30);
+                return;
+            }
+            var decision = optimizer.Evaluate(samples, currentNode, now);
+            nextNodeCheck = now + decision.NextCheck;
+            if (decision.SwitchTo is { } node)
+            {
+                await Run("正在应用自动选节点结果…", async () =>
+                {
+                    if (node == CoreSession.Blocked) await current.BlockTunnelConnections();
+                    else await current.Select(node, pending.Token);
+                    activeNode = node;
+                    optimizer.Switched(node, now);
+                    return Result(true, node == CoreSession.Blocked ? RegionUnavailable()
+                        : node == CoreSession.Automatic ? "暂时使用自动后备节点。" : $"自动选择 · {node}");
+                }, "暂时无法应用自动选节点结果。");
+            }
+        }
+        catch (OperationCanceledException) when (pending.IsCancellationRequested) { }
+        catch (Exception)
+        {
+            if (!pending.IsCancellationRequested) nextNodeCheck = DateTimeOffset.Now.AddMinutes(3);
+        }
+        finally { if (nodeProbe == pending) nodeProbe = null; }
+    }
+
+    void CancelNodeProbe()
+    {
+        var previous = nodeProbe;
+        nodeProbe = null;
+        previous?.Cancel();
+    }
+
+    void ObserveNodeHealth(IReadOnlyList<(string Name, bool Healthy, bool ConfirmedByRetry)> results)
+    {
+        if (!CanRefreshActiveSubscription) return;
+        foreach (var sample in results)
+        {
+            var observation = failures.Observe(sample.Name, sample.Healthy);
+            if (sample.ConfirmedByRetry && observation == NodeFailureObservation.Retest)
+                failures.Observe(sample.Name, false);
+        }
+    }
+
+    void ObserveManualPerformance(NodeMeasurement[] samples, string? activeAtStart)
+    {
+        if (selectedNode != CoreSession.Automatic || routingMode == "direct" || activeAtStart is null ||
+            (activeNode == CoreSession.Automatic ? automaticMember : activeNode) != activeAtStart) return;
+        var now = DateTimeOffset.Now;
+        if (optimizer.ObserveManualRound(samples, activeAtStart, now))
+        {
+            var check = now.AddMinutes(3);
+            if (check < nextNodeCheck) nextNodeCheck = check;
+            Message = "当前节点延迟和速度均明显落后，已安排提前复测。";
+            Changed?.Invoke();
+        }
+    }
+
+    async Task RefreshAfterNodeFailure()
+    {
+        try
+        {
+            var result = await Run("已确认有节点失效，正在更新订阅…", () => ImportSubscription(Subscription), "节点失效后自动更新订阅失败。");
+            var now = DateTimeOffset.Now;
+            healthUpdateNotice = $"{now:MM-dd HH:mm}  发现失效节点 · " +
+                (result.Ok ? "订阅已更新，下次连接生效" : "更新失败，可在管理订阅中重试");
+            Message = healthUpdateNotice;
+            Changed?.Invoke();
+            try
+            {
+                Directory.CreateDirectory(RoutingLog.DirectoryPath);
+                File.AppendAllText(Path.Combine(RoutingLog.DirectoryPath, $"subscription-updates-{now:yyyy-MM}.log"),
+                    healthUpdateNotice + Environment.NewLine);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
+        finally { failures.Finish(); }
+    }
+
+    internal string CheckScheduleText()
+    {
+        if (session?.Active != true) return "连接后开始自动测速";
+        if (routingMode == "direct") return "直连期间暂停自动测速";
+        if (nodeProbe is not null) return "自动测速中";
+        int seconds = (int)Math.Max(0, Math.Ceiling((nextNodeCheck - DateTimeOffset.Now).TotalSeconds));
+        return seconds > 0 ? $"下次自动测速  {seconds / 60:D2}:{seconds % 60:D2}" :
+            latencyReports.IsRunning ? "手动测试结束后自动测速" : "即将自动测速";
+    }
+
+    void Stop()
+    {
+        latencyReports.Cancel("连接已断开，测速已取消。");
+        CancelNodeProbe();
+        trafficReader?.Cancel();
+        trafficReader = null;
+        DownloadBytesPerSecond = UploadBytesPerSecond = null;
+        automaticMember = null;
+        nextMemberRead = DateTimeOffset.MinValue;
+        try
+        {
+            if (systemProxy is null) SystemProxy.Recover();
+            else systemProxy.Dispose();
+        }
+        finally
+        {
+            var previous = session;
+            systemProxy = null;
+            session = null;
+            activeSubscription = null;
+            mode = selectedNode = activeNode = null;
+            nodes = [];
+            nodeQuality = [];
+            lastNodeCheck = null;
+            previous?.Dispose();
+            ReadReportProfile();
+        }
+    }
+
+    public void Dispose() => Stop();
+
+    public static bool IsAdministrator()
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+    }
+}

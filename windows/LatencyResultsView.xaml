@@ -1,0 +1,82 @@
+<UserControl x:Class="PersonalTunnel.LatencyResultsView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/>
+    </Grid.RowDefinitions>
+    <Border Style="{DynamicResource Card}" Background="{DynamicResource HeroFill}" Padding="18,13" Margin="0,0,0,9">
+      <StackPanel>
+        <DockPanel>
+          <Button x:Name="TestAllLatency" DockPanel.Dock="Right" Content="开始测试" Click="TestClick"
+                  Style="{DynamicResource PrimaryButton}" VerticalAlignment="Center"/>
+          <TextBlock Text="节点测速" FontSize="24" FontWeight="SemiBold"/>
+        </DockPanel>
+        <TextBlock x:Name="CurrentLatency" Margin="0,8,0,0" TextWrapping="Wrap" FontWeight="SemiBold"/>
+        <TextBlock x:Name="TestScope" Style="{DynamicResource Caption}" TextWrapping="Wrap" Margin="0,3,0,0"/>
+        <TextBlock x:Name="LatencyCountdown" Margin="0,4,0,0" Foreground="#5647A2" Typography.NumeralAlignment="Tabular"/>
+      </StackPanel>
+    </Border>
+    <StackPanel Grid.Row="1" Margin="1,0,1,8">
+      <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+        <RadioButton x:Name="ManualHistory" Content="手动测速" IsChecked="True" Checked="HistoryChanged" Margin="0,0,16,0"/>
+        <RadioButton x:Name="AutomaticHistory" Content="自动测速" Checked="HistoryChanged"/>
+      </StackPanel>
+      <DockPanel>
+        <Button x:Name="PreviousRound" DockPanel.Dock="Right" Click="PreviousClick" Visibility="Collapsed"
+                Padding="8,2" MinHeight="26" Margin="8,0,0,0" Content="上次完整结果"/>
+        <TextBlock x:Name="RoundSummary" FontWeight="SemiBold" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+      </DockPanel>
+      <TextBlock x:Name="RoundDetails" Style="{DynamicResource Caption}" Margin="0,3,0,0" TextWrapping="Wrap"/>
+      <ProgressBar x:Name="RoundProgress" Height="4" Margin="0,6,0,0" Foreground="#7467DE" Background="#E8E6FA"
+                   Visibility="Collapsed" AutomationProperties.Name="测速进度"/>
+      <TextBlock x:Name="Notice" Style="{DynamicResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap" Visibility="Collapsed"/>
+      <TextBlock x:Name="SubscriptionEvent" Style="{DynamicResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap" Visibility="Collapsed"/>
+    </StackPanel>
+    <Border Grid.Row="2" Style="{DynamicResource Card}" Padding="12,7">
+      <Grid>
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+        <Grid Margin="7,3,24,8">
+          <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="66"/><ColumnDefinition Width="97"/><ColumnDefinition Width="72"/></Grid.ColumnDefinitions>
+          <TextBlock Text="节点" Style="{DynamicResource Caption}"/>
+          <Button x:Name="SortDelay" Grid.Column="1" Content="延迟 ↑" Padding="3,0" MinHeight="21" HorizontalAlignment="Right" Click="SortDelayClick" ToolTip="按延迟从低到高排列"/>
+          <Button x:Name="SortSpeed" Grid.Column="2" Content="下载速度" Padding="3,0" MinHeight="21" HorizontalAlignment="Right" Click="SortSpeedClick" ToolTip="按下载速度从高到低排列"/>
+          <TextBlock x:Name="LastColumn" Grid.Column="3" Text="测试时间" Style="{DynamicResource Caption}" TextAlignment="Right"/>
+        </Grid>
+        <ListView Grid.Row="1" x:Name="LatencyList" Background="Transparent" BorderThickness="0"
+                  ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Visible"
+                  AutomationProperties.Name="节点延迟测试结果">
+          <ListView.ItemContainerStyle>
+            <Style TargetType="ListViewItem">
+              <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+              <Setter Property="Padding" Value="6,3"/>
+              <Setter Property="MinHeight" Value="32"/>
+              <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}"/>
+            </Style>
+          </ListView.ItemContainerStyle>
+          <ListView.ItemTemplate>
+            <DataTemplate>
+              <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="66"/><ColumnDefinition Width="97"/><ColumnDefinition Width="72"/></Grid.ColumnDefinitions>
+                <DockPanel Margin="0,0,6,0">
+                  <Border DockPanel.Dock="Right" Padding="5,1" CornerRadius="4" Background="#EAE6FF"
+                          Visibility="{Binding CurrentBadge}" VerticalAlignment="Center" Margin="5,0,0,0">
+                    <TextBlock Text="{Binding BadgeText}" FontSize="11" Foreground="#5045AA"/>
+                  </Border>
+                  <TextBlock x:Name="RowNode" Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}"/>
+                </DockPanel>
+                <TextBlock x:Name="RowLatency" Grid.Column="1" Text="{Binding Result}" TextAlignment="Right"
+                           FontWeight="SemiBold" Foreground="{Binding ResultBrush}" Typography.NumeralAlignment="Tabular"/>
+                <TextBlock x:Name="RowSpeed" Grid.Column="2" Text="{Binding Bandwidth}" TextAlignment="Right" Typography.NumeralAlignment="Tabular"/>
+                <TextBlock x:Name="RowTime" Grid.Column="3" Text="{Binding Time}" TextAlignment="Right"
+                           Style="{DynamicResource Caption}" Typography.NumeralAlignment="Tabular"/>
+              </Grid>
+            </DataTemplate>
+          </ListView.ItemTemplate>
+        </ListView>
+        <TextBlock x:Name="EmptyState" Grid.Row="1" Text="还没有这份订阅的测速记录" TextAlignment="Center"
+                   VerticalAlignment="Center" Style="{DynamicResource Caption}" TextWrapping="Wrap"/>
+      </Grid>
+    </Border>
+  </Grid>
+</UserControl>

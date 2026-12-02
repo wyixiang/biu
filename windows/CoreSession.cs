@@ -17,6 +17,10 @@ internal sealed class CoreSession : IDisposable
     public const string Group = "Tunnel";
     public const string Automatic = "Automatic";
     public const string Blocked = "REJECT";
+    const string ProbeGroup = "PersonalTunnelProbe";
+    const string ReportGroup = "PersonalTunnelReport";
+    const string ReportProvider = "manual-latency";
+    const string ProbeUser = "probe";
     // Some providers encode account notices as placeholder proxies in the subscription.
     internal const string ProviderNotice = @"^(剩余流量\s*[:：]|距离下次重置剩余\s*[:：]|套餐到期\s*[:：]|官网\s*[:：]?\s*[a-zA-Z0-9-]+\.)";
     const string Probe = "https://www.gstatic.com/generate_204";
@@ -28,6 +32,8 @@ internal sealed class CoreSession : IDisposable
     public static readonly string Core = Path.Combine(AppContext.BaseDirectory, "mihomo.exe");
     public static readonly string Choice = Path.Combine(Home, "node.txt");
     readonly string secret = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+    readonly string probePassword = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
+    readonly string reportPassword = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
     readonly HttpClient api = new(new HttpClientHandler { UseProxy = false })
     {
         Timeout = TimeSpan.FromSeconds(10)
@@ -35,6 +41,7 @@ internal sealed class CoreSession : IDisposable
     readonly KillOnCloseJob job = new();
     Process? process;
     public int ProxyPort { get; private set; }
+    int probePort, reportPort;
     public string[]? LoadedIkerRules { get; private set; }
     volatile string logPolicy = "switching";
     public bool Active => process is { HasExited: false };
@@ -136,6 +143,11 @@ internal sealed class CoreSession : IDisposable
         ProxyPort = FreePort();
         int controller;
         do { controller = FreePort(); } while (controller == ProxyPort);
+        if (!auxiliary)
+        {
+            do { probePort = FreePort(); } while (probePort == ProxyPort || probePort == controller);
+            do { reportPort = FreePort(); } while (reportPort == ProxyPort || reportPort == controller || reportPort == probePort);
+        }
         var path = Path.Combine(Home, "runtime-" + Guid.NewGuid().ToString("N") + ".json");
         try
         {
@@ -190,11 +202,33 @@ internal sealed class CoreSession : IDisposable
         finally { File.Delete(path); }
     }
 
-    public async Task Select(string name)
+    public Task Select(string name, CancellationToken cancellation = default) => Select(Group, name, cancellation);
+
+    public async Task BlockTunnelConnections()
     {
-        using var body = new StringContent(JsonSerializer.Serialize(new { name }), Encoding.UTF8, "application/json");
-        using var res = await api.PutAsync($"proxies/{Group}", body);
-        res.EnsureSuccessStatusCode();
+        await Select(Blocked);
+        await CloseTunnelConnections();
+        // Mihomo 1.19.34 lists a flow only after dial succeeds. Let in-flight TCP/UDP dials
+        // pass their five-second deadline, then close any that finished under the old selector.
+        await Task.Delay(TimeSpan.FromSeconds(5.25));
+        await CloseTunnelConnections();
+    }
+
+    async Task CloseTunnelConnections()
+    {
+        using var snapshot = await api.GetAsync("connections");
+        snapshot.EnsureSuccessStatusCode();
+        using var document = JsonDocument.Parse(await snapshot.Content.ReadAsStringAsync());
+        var connections = document.RootElement.GetProperty("connections");
+        if (connections.ValueKind == JsonValueKind.Null) return;
+        var ids = connections.EnumerateArray()
+            .Where(connection => connection.GetProperty("chains").EnumerateArray().Any(link => link.GetString() == Group))
+            .Select(connection => connection.GetProperty("id").GetGuid()).ToArray();
+        await Parallel.ForEachAsync(ids, new ParallelOptions { MaxDegreeOfParallelism = 8 }, async (id, token) =>
+        {
+            using var response = await api.DeleteAsync($"connections/{id}", token);
+            response.EnsureSuccessStatusCode();
+        });
     }
 
     public async Task SetRoutingMode(string value)
@@ -215,12 +249,82 @@ internal sealed class CoreSession : IDisposable
         response.EnsureSuccessStatusCode();
     }
 
+    public Task SelectProbe(string name, CancellationToken cancellation) => Select(ProbeGroup, name, cancellation);
+
+    public async Task<WebProxy> SelectReportProbe(string name, CancellationToken cancellation)
+    {
+        await Select(ReportGroup, name, cancellation);
+        return LocalProbeProxy(reportPort, reportPassword);
+    }
+
+    public async Task<string?> AutomaticMember(CancellationToken token)
+    {
+        using var response = await api.GetAsync($"proxies/{Automatic}", token);
+        response.EnsureSuccessStatusCode();
+        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(token));
+        return json.RootElement.TryGetProperty("now", out var member) ? member.GetString() : null;
+    }
+
+    public async Task ReadTraffic(Action<long, long> receive, CancellationToken token)
+    {
+        using var response = await api.GetAsync("traffic", HttpCompletionOption.ResponseHeadersRead, token);
+        response.EnsureSuccessStatusCode();
+        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
+        while (!token.IsCancellationRequested)
+        {
+            using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
+            idle.CancelAfter(TimeSpan.FromSeconds(5));
+            var line = await reader.ReadLineAsync(idle.Token) ?? throw new EndOfStreamException();
+            using var json = JsonDocument.Parse(line);
+            receive(json.RootElement.GetProperty("down").GetInt64(), json.RootElement.GetProperty("up").GetInt64());
+        }
+    }
+
+    public WebProxy ProbeProxy() => LocalProbeProxy(probePort, probePassword);
+
+    static WebProxy LocalProbeProxy(int port, string password) => new($"http://127.0.0.1:{port}")
+    {
+        Credentials = new NetworkCredential(ProbeUser, password)
+    };
+
+    async Task Select(string group, string name, CancellationToken cancellation)
+    {
+        using var body = new StringContent(JsonSerializer.Serialize(new { name }), Encoding.UTF8, "application/json");
+        using var res = await api.PutAsync($"proxies/{group}", body, cancellation);
+        res.EnsureSuccessStatusCode();
+    }
+
     public async Task<int> Latency()
     {
         using var res = await api.GetAsync($"proxies/{Group}/delay?timeout=5000&url={Uri.EscapeDataString(Probe)}");
         res.EnsureSuccessStatusCode();
         using var json = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
         return json.RootElement.GetProperty("delay").GetInt32();
+    }
+
+    public async Task<int?> ProbeLatency(string node, CancellationToken cancellation, bool manual = false)
+    {
+        var proxy = $"providers/proxies/{(manual ? ReportProvider : "profile")}/{Uri.EscapeDataString(node)}";
+        var path = proxy + "/healthcheck" +
+            $"?timeout=3500&expected=204&url={Uri.EscapeDataString(Probe)}";
+        using var res = await api.GetAsync(path, cancellation);
+        if (manual && res.StatusCode is HttpStatusCode.GatewayTimeout or HttpStatusCode.RequestTimeout)
+            throw new TimeoutException();
+        if (!res.IsSuccessStatusCode) return null;
+        using var result = JsonDocument.Parse(await res.Content.ReadAsStringAsync(cancellation));
+        if (result.RootElement.ValueKind != JsonValueKind.Object ||
+            !result.RootElement.TryGetProperty("delay", out var delay) || delay.ValueKind != JsonValueKind.Number ||
+            !delay.TryGetInt32(out int ms) || ms <= 0) return null;
+
+        // Mihomo can return a delay for a completed HTTP exchange even if the target
+        // returned an unexpected status. The per-URL health state checks expected=204.
+        using var details = await api.GetAsync(proxy, cancellation);
+        if (!details.IsSuccessStatusCode) return null;
+        using var health = JsonDocument.Parse(await details.Content.ReadAsStringAsync(cancellation));
+        return health.RootElement.ValueKind == JsonValueKind.Object &&
+            health.RootElement.TryGetProperty("extra", out var extra) && extra.ValueKind == JsonValueKind.Object &&
+            extra.TryGetProperty(Probe, out var test) && test.ValueKind == JsonValueKind.Object &&
+            test.TryGetProperty("alive", out var alive) && alive.ValueKind == JsonValueKind.True ? ms : null;
     }
 
     public static async Task CheckRules(string? overrideFile)
@@ -277,13 +381,18 @@ internal sealed class CoreSession : IDisposable
 
         var groups = new List<object>
         {
-            new Dictionary<string, object> { ["name"] = Group, ["type"] = "select", ["proxies"] = new[] { Automatic },
+            // Mihomo falls back to the first member if a selected provider node disappears.
+            new Dictionary<string, object> { ["name"] = Group, ["type"] = "select", ["proxies"] = new[] { Blocked, Automatic },
                 ["use"] = new[] { "profile" }, ["exclude-filter"] = ProviderNotice },
             new Dictionary<string, object> { ["name"] = Automatic, ["type"] = "url-test", ["use"] = new[] { "profile" },
-                ["url"] = Probe, ["expected-status"] = "204", ["interval"] = 300, ["tolerance"] = 50, ["exclude-filter"] = ProviderNotice,
+                // The app schedules region-filtered probes. A positive interval makes Mihomo probe the whole provider.
+                ["url"] = Probe, ["expected-status"] = "204", ["interval"] = 0, ["tolerance"] = 50, ["exclude-filter"] = ProviderNotice,
                 ["empty-fallback"] = Blocked }
         };
         var providers = new Dictionary<string, object> { ["profile"] = new { type = "file", path = provider } };
+        // Each provider owns its own Mihomo health history. The manual report must not
+        // change the history consulted by the active url-test group.
+        if (!auxiliary) providers[ReportProvider] = new { type = "file", path = provider };
         var config = new Dictionary<string, object>
         {
             ["mixed-port"] = ProxyPort,
@@ -302,6 +411,15 @@ internal sealed class CoreSession : IDisposable
         };
         if (!auxiliary)
         {
+            groups.Add(new { name = ProbeGroup, type = "select", use = new[] { "profile" }, hidden = true });
+            groups.Add(new { name = ReportGroup, type = "select", use = new[] { ReportProvider }, hidden = true });
+            config["listeners"] = new[]
+            {
+                new { name = "personal-tunnel-probe", type = "http", listen = "127.0.0.1",
+                    port = probePort, proxy = ProbeGroup, users = new[] { new { username = ProbeUser, password = probePassword } } },
+                new { name = "personal-tunnel-report", type = "http", listen = "127.0.0.1",
+                    port = reportPort, proxy = ReportGroup, users = new[] { new { username = ProbeUser, password = reportPassword } } }
+            };
             LoadedIkerRules = RoutingRules.ApplySwitchable(config);
         }
         if (tun)
