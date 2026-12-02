@@ -16,6 +16,7 @@ public partial class App : Application
     TunnelController? controller;
     DispatcherTimer? watchdog;
     MainWindow? dashboard;
+    TaskbarBar? bar;
     internal bool IsExiting => exiting;
 
     protected override async void OnStartup(StartupEventArgs e)
@@ -41,6 +42,8 @@ public partial class App : Application
             watchdog.Start();
             _ = Task.Run(() => Serve(pipe, stopping.Token));
             if (!background) ShowWindow(elevatedRestart);
+            bar = new TaskbarBar(controller, () => ShowWindow(), RequestQuit);
+            bar.Start();
         }
         catch (Exception)
         {
@@ -182,6 +185,7 @@ public partial class App : Application
         stopping.Cancel();
         exiting = true;
         watchdog?.Stop();
+        bar?.Stop();
         try { controller?.Dispose(); }
         finally
         {

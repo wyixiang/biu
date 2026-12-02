@@ -316,7 +316,7 @@
       <Border x:Name="Feedback" Background="#E9EAF7" Padding="11,6" CornerRadius="7" Margin="0,0,0,6">
         <TextBlock x:Name="Status" Foreground="#424870" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
       </Border>
-      <TextBlock Style="{StaticResource Caption}" Text="关闭窗口后仍在后台运行，再次启动程序可重新打开。" TextWrapping="Wrap"/>
+      <TextBlock Style="{StaticResource Caption}" Text="关闭窗口后仍在后台运行，点击任务栏状态条可重新打开。" TextWrapping="Wrap"/>
     </StackPanel>
   </Grid>
 </Window>
