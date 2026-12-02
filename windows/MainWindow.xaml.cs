@@ -134,6 +134,7 @@ public partial class MainWindow : Window
                 var saved = File.Exists(CoreSession.Choice) ? File.ReadAllText(CoreSession.Choice) : "";
                 var node = nodes.Contains(saved) ? saved : nodes[0];
                 await session.Select(node);
+                await session.SetRoutingMode("ikerRule");
                 populating = true;
                 Nodes.ItemsSource = nodes.Select(x => new Node(x)).ToArray();
                 Nodes.SelectedIndex = Array.IndexOf(nodes, node);

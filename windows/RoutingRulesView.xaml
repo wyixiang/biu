@@ -1,0 +1,53 @@
+<UserControl x:Class="PersonalTunnel.RoutingRulesView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <Grid>
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/>
+    </Grid.RowDefinitions>
+    <Border Style="{DynamicResource Card}" Padding="16,12" Margin="0,0,0,8">
+      <StackPanel>
+        <TextBlock Text="分流规则" FontSize="24" FontWeight="SemiBold"/>
+        <TextBlock x:Name="ModeSummary" Margin="0,4,0,8" Style="{DynamicResource Caption}" TextWrapping="Wrap"/>
+        <Grid>
+          <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="10"/><ColumnDefinition/></Grid.ColumnDefinitions>
+          <StackPanel>
+            <TextBlock Text="规则来源" Margin="0,0,0,3"/>
+            <ComboBox x:Name="Sources" DisplayMemberPath="Label" AutomationProperties.Name="规则来源"
+                      SelectionChanged="SourceChanged"/>
+          </StackPanel>
+          <StackPanel Grid.Column="2">
+            <TextBlock Text="查找内容" Margin="0,0,0,3"/>
+            <TextBox x:Name="SearchBox" AutomationProperties.Name="查找规则内容" TextChanged="SearchChanged"/>
+          </StackPanel>
+        </Grid>
+        <TextBlock x:Name="SourceNote" Margin="0,7,0,0" Style="{DynamicResource Caption}" TextWrapping="Wrap"/>
+      </StackPanel>
+    </Border>
+    <Border Grid.Row="1" Style="{DynamicResource Card}" Padding="7">
+      <Grid>
+        <ListBox x:Name="Lines" AutomationProperties.Name="规则行" BorderThickness="0" Background="Transparent"
+                 ScrollViewer.HorizontalScrollBarVisibility="Auto" ScrollViewer.VerticalScrollBarVisibility="Auto">
+          <ListBox.ItemTemplate>
+            <DataTemplate>
+              <StackPanel Orientation="Horizontal">
+                <TextBlock Text="{Binding Number}" MinWidth="53" Style="{DynamicResource Caption}" TextAlignment="Right" Margin="0,0,12,0"/>
+                <TextBlock Text="{Binding Text}" FontFamily="Consolas, Microsoft YaHei UI" VerticalAlignment="Center"/>
+              </StackPanel>
+            </DataTemplate>
+          </ListBox.ItemTemplate>
+        </ListBox>
+        <TextBlock x:Name="Empty" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="10"
+                   TextWrapping="Wrap" Style="{DynamicResource Caption}" AutomationProperties.LiveSetting="Polite"/>
+      </Grid>
+    </Border>
+    <DockPanel Grid.Row="2" Margin="0,8,0,0">
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+        <Button x:Name="Previous" Content="上一页" Click="PreviousClick" Padding="8,2" MinHeight="27"/>
+        <Button x:Name="Next" Content="下一页" Click="NextClick" Padding="8,2" MinHeight="27" Margin="6,0,0,0"/>
+      </StackPanel>
+      <TextBlock x:Name="Counts" Style="{DynamicResource Caption}" VerticalAlignment="Center" TextWrapping="Wrap"
+                 AutomationProperties.LiveSetting="Polite"/>
+    </DockPanel>
+  </Grid>
+</UserControl>

@@ -16,6 +16,7 @@ internal sealed class CoreSession : IDisposable
     public const int MaxProfile = 4 * 1024 * 1024;
     public const string Group = "Tunnel";
     public const string Automatic = "Automatic";
+    public const string Blocked = "REJECT";
     // Some providers encode account notices as placeholder proxies in the subscription.
     internal const string ProviderNotice = @"^(剩余流量\s*[:：]|距离下次重置剩余\s*[:：]|套餐到期\s*[:：]|官网\s*[:：]?\s*[a-zA-Z0-9-]+\.)";
     const string Probe = "https://www.gstatic.com/generate_204";
@@ -34,6 +35,8 @@ internal sealed class CoreSession : IDisposable
     readonly KillOnCloseJob job = new();
     Process? process;
     public int ProxyPort { get; private set; }
+    public string[]? LoadedIkerRules { get; private set; }
+    volatile string logPolicy = "switching";
     public bool Active => process is { HasExited: false };
 
     public static async Task<SubscriptionProfile> Download(string raw)
@@ -114,7 +117,7 @@ internal sealed class CoreSession : IDisposable
         {
             await File.WriteAllBytesAsync(file, profile.Data);
             using var test = new CoreSession();
-            var names = await test.Start(tun: false, file);
+            var names = await test.Start(tun: false, file, auxiliary: true);
             int count = names.Length - 1;
             var profileId = Convert.ToHexString(SHA256.HashData(profile.Data));
             Quota.Replace(file, destination, () => Quota.Save(QuotaCache, profile.SourceId, profileId,
@@ -124,33 +127,40 @@ internal sealed class CoreSession : IDisposable
         finally { File.Delete(file); }
     }
 
-    public async Task<string[]> Start(bool tun, string provider)
+    public async Task<string[]> Start(bool tun, string provider, bool auxiliary = false)
     {
         if (!File.Exists(Core)) throw new TunnelException("请将官方 Mihomo 内核 mihomo.exe 放到程序目录。");
         if (!File.Exists(provider)) throw new TunnelException("请先导入 ClashMeta 订阅。");
         Directory.CreateDirectory(Home);
+        if (!auxiliary) RoutingRules.InstallGeoData();
         ProxyPort = FreePort();
         int controller;
         do { controller = FreePort(); } while (controller == ProxyPort);
         var path = Path.Combine(Home, "runtime-" + Guid.NewGuid().ToString("N") + ".json");
         try
         {
-            await File.WriteAllTextAsync(path, Config(ProxyPort, controller, secret, Path.GetFileName(provider), tun));
+            await File.WriteAllTextAsync(path, Config(controller, Path.GetFileName(provider), tun, auxiliary));
             var launch = new ProcessStartInfo(Core)
             {
                 UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardOutput = true, RedirectStandardError = true
+                RedirectStandardOutput = true, RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8
             };
+            launch.Environment["CLICOLOR_FORCE"] = "0";
             foreach (var arg in new[] { "-d", Home, "-f", path }) launch.ArgumentList.Add(arg);
             process = Process.Start(launch) ?? throw new TunnelException("无法运行 Mihomo。");
             job.Add(process);
-            process.OutputDataReceived += static (_, _) => { };
+            var routingLog = auxiliary ? null : new RoutingLog();
+            process.OutputDataReceived += (_, args) =>
+            {
+                if (args.Data is { } line) routingLog?.Capture(line, logPolicy);
+            };
             process.ErrorDataReceived += static (_, _) => { };
             process.BeginOutputReadLine();
             process.BeginErrorReadLine();
             api.BaseAddress = new Uri($"http://127.0.0.1:{controller}/");
             api.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secret);
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             while (!timeout.IsCancellationRequested)
             {
                 if (!Active) break;
@@ -162,7 +172,7 @@ internal sealed class CoreSession : IDisposable
                         using var json = JsonDocument.Parse(await res.Content.ReadAsStringAsync(timeout.Token));
                         var nodes = json.RootElement.GetProperty("all").EnumerateArray()
                             .Select(x => x.GetString()).OfType<string>()
-                            .Where(x => x != "COMPATIBLE").ToArray();
+                            .Where(x => x is not ("COMPATIBLE" or Blocked)).ToArray();
                         if (nodes.Length < 2)
                             throw new TunnelException("没有读取到节点。请导入 ClashMeta YAML 节点列表。");
                         return nodes;
@@ -187,6 +197,24 @@ internal sealed class CoreSession : IDisposable
         res.EnsureSuccessStatusCode();
     }
 
+    public async Task SetRoutingMode(string value)
+    {
+        var disabled = RoutingRules.SwitchDisabled(value);
+        logPolicy = "switching";
+        // Hold traffic at rule zero while the core toggles the rules one by one.
+        await ToggleRules(new() { [0] = false });
+        await ToggleRules(disabled);
+        await ToggleRules(new() { [0] = true });
+        logPolicy = value;
+    }
+
+    async Task ToggleRules(Dictionary<int, bool> disabled)
+    {
+        using var body = new StringContent(JsonSerializer.Serialize(disabled), Encoding.UTF8, "application/json");
+        using var response = await api.PatchAsync("rules/disable", body);
+        response.EnsureSuccessStatusCode();
+    }
+
     public async Task<int> Latency()
     {
         using var res = await api.GetAsync($"proxies/{Group}/delay?timeout=5000&url={Uri.EscapeDataString(Probe)}");
@@ -195,41 +223,87 @@ internal sealed class CoreSession : IDisposable
         return json.RootElement.GetProperty("delay").GetInt32();
     }
 
-    public static string Config(int proxy, int controller, string token, string provider, bool tun)
+    public static async Task CheckRules(string? overrideFile)
     {
+        if (!File.Exists(Core)) throw new TunnelException("请将官方 Mihomo 内核 mihomo.exe 放到程序目录。");
         var config = new Dictionary<string, object>
         {
-            ["mixed-port"] = proxy,
+            ["proxy-groups"] = new[] { new { name = Group, type = "select", proxies = new[] { "DIRECT" } } }
+        };
+        RoutingRules.Apply(config, overrideFile);
+        Directory.CreateDirectory(Home);
+        RoutingRules.InstallGeoData();
+        var path = Path.Combine(Home, "rules-check-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            await File.WriteAllTextAsync(path, JsonSerializer.Serialize(config));
+            using var limits = new KillOnCloseJob();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var launch = new ProcessStartInfo(Core)
+            {
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            foreach (var arg in new[] { "-t", "-d", Home, "-f", path }) launch.ArgumentList.Add(arg);
+            using var child = Process.Start(launch) ?? throw new TunnelException("无法运行 Mihomo。");
+            if (!child.HasExited)
+            {
+                try { limits.Add(child); }
+                catch (System.ComponentModel.Win32Exception) when (child.HasExited) { }
+            }
+            await Task.WhenAll(child.StandardOutput.ReadToEndAsync(timeout.Token),
+                child.StandardError.ReadToEndAsync(timeout.Token), child.WaitForExitAsync(timeout.Token));
+            if (child.ExitCode != 0) throw new TunnelException("Mihomo 校验失败。请检查分流规则和 Geo 数据。");
+        }
+        finally { File.Delete(path); }
+    }
+
+    string Config(int controller, string provider, bool tun, bool auxiliary)
+    {
+        var dns = new Dictionary<string, object> { ["enable"] = tun, ["ipv6"] = true, ["enhanced-mode"] = "fake-ip" };
+        if (tun)
+        {
+            dns["default-nameserver"] = new[] { "223.5.5.5" };
+            dns["nameserver"] = new[] { "https://1.1.1.1/dns-query", "https://223.5.5.5/dns-query" };
+            dns["proxy-server-nameserver"] = new[] { "https://223.5.5.5/dns-query" };
+            dns["direct-nameserver"] = new[] { "system" };
+            dns["fake-ip-filter"] = new[] { "localhost", "+.localhost", "+.local", "+.lan", "+.home.arpa" };
+            dns["nameserver-policy"] = new Dictionary<string, string[]>
+            {
+                ["geosite:cn"] = ["https://223.5.5.5/dns-query", "https://doh.pub/dns-query"],
+                ["+.local,+.lan,+.home.arpa,localhost"] = ["system"]
+            };
+        }
+
+        var groups = new List<object>
+        {
+            new Dictionary<string, object> { ["name"] = Group, ["type"] = "select", ["proxies"] = new[] { Automatic },
+                ["use"] = new[] { "profile" }, ["exclude-filter"] = ProviderNotice },
+            new Dictionary<string, object> { ["name"] = Automatic, ["type"] = "url-test", ["use"] = new[] { "profile" },
+                ["url"] = Probe, ["expected-status"] = "204", ["interval"] = 300, ["tolerance"] = 50, ["exclude-filter"] = ProviderNotice,
+                ["empty-fallback"] = Blocked }
+        };
+        var providers = new Dictionary<string, object> { ["profile"] = new { type = "file", path = provider } };
+        var config = new Dictionary<string, object>
+        {
+            ["mixed-port"] = ProxyPort,
             ["allow-lan"] = false,
             ["bind-address"] = "127.0.0.1",
             ["external-controller"] = $"127.0.0.1:{controller}",
-            ["secret"] = token,
+            ["secret"] = secret,
             ["mode"] = "rule",
-            ["log-level"] = "error",
+            ["log-level"] = auxiliary ? "error" : "info",
             ["ipv6"] = true,
             ["profile"] = new Dictionary<string, object> { ["store-selected"] = false },
-            ["dns"] = new Dictionary<string, object>
-            {
-                ["enable"] = tun, ["ipv6"] = true, ["enhanced-mode"] = "fake-ip",
-                ["nameserver"] = new[] { "https://1.1.1.1/dns-query", "https://223.5.5.5/dns-query" }
-            },
-            ["proxy-providers"] = new Dictionary<string, object>
-            {
-                ["profile"] = new { type = "file", path = provider }
-            },
-            ["proxy-groups"] = new object[]
-            {
-                new { name = Group, type = "select", proxies = new[] { Automatic }, use = new[] { "profile" } },
-                new { name = Automatic, type = "url-test", use = new[] { "profile" }, url = Probe, interval = 600, tolerance = 50 }
-            },
-            ["rules"] = new[]
-            {
-                "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve", "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
-                "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve", "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
-                "IP-CIDR6,::1/128,DIRECT,no-resolve", "IP-CIDR6,fc00::/7,DIRECT,no-resolve",
-                "MATCH,Tunnel"
-            }
+            ["dns"] = dns,
+            ["proxy-providers"] = providers,
+            ["proxy-groups"] = groups,
+            ["rules"] = new[] { "MATCH,Tunnel", "MATCH,REJECT" }
         };
+        if (!auxiliary)
+        {
+            LoadedIkerRules = RoutingRules.ApplySwitchable(config);
+        }
         if (tun)
             config["tun"] = new Dictionary<string, object>
             {
