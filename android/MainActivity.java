@@ -277,6 +277,13 @@ public final class MainActivity extends Activity {
         diagnostic.addView(text("网络工具", 20, BLACK, true));
         tool(diagnostic, "连接诊断", "查看 Android 网络、VPN、出站模式和连接状态。", this::showDiagnostics);
         tool(diagnostic, "Cloudflare 测速", "在浏览器测量当前连接的下载、上传和延迟。", () -> openUrl("https://speed.cloudflare.com/"));
+        tool(diagnostic, "NAT 检测", "用 STUN 检查手机网络的 UDP 连通和地址映射。", () -> runTool("NAT 检测", NetworkTools::nat));
+        tool(diagnostic, "GeoIP 查询", "使用本地数据库查询数字 IP 地址。", () ->
+            ask("GeoIP 查询", "IPv4 或 IPv6 地址", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
+                "查询", address -> runTool("GeoIP 查询", () -> NetworkTools.geo(this, address))));
+        tool(diagnostic, "Google API 可用性检查", "检测 Gemini API 的连通、响应及出口地区。", this::checkGoogle);
+        tool(diagnostic, "从 Switch 导入媒体", "通过 Switch 的本地 WLAN 保存照片或视频。",
+            () -> startActivity(new Intent(this, SwitchMediaActivity.class)));
         var log = card(parent, WHITE);
         log.addView(text("多机日志摘要", 20, BLACK, true));
         put(log, text("导出近 7 天的摘要，或选择多个文件归并。摘要可与 Windows 版交换。", 14, MUTED, false), 7);
@@ -355,9 +362,53 @@ public final class MainActivity extends Activity {
             }).setNegativeButton("取消", null).show();
     }
 
+    void checkGoogle() {
+        var key = input("Gemini API 密钥，可留空", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        var box = column();
+        box.setPadding(dp(20), dp(9), dp(20), dp(9));
+        box.addView(text("不填密钥也可检查网络连通。密钥只发送给 Google 进行本次检测。", 13, MUTED, false));
+        put(box, key, 8);
+        new AlertDialog.Builder(this).setTitle("Google API 可用性检查").setView(box)
+            .setPositiveButton("检测", (dialog, button) -> {
+                String value = key.getText().toString().trim();
+                key.setText("");
+                var core = TunnelService.diagnosticCore();
+                runTool("Google API 可用性检查", () -> RoutedDiagnostics.google(core, value));
+            }).setNegativeButton("取消", null).show();
+    }
+
     void openUrl(String address) {
         try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(address))); }
         catch (RuntimeException error) { toast("当前没有可用的浏览器。"); }
+    }
+
+    interface Diagnostic { String execute() throws Exception; }
+    void runTool(String name, Diagnostic check) {
+        if (busy) { toast("请等待当前操作完成。"); return; }
+        busy = true;
+        logMessage = name + "正在运行…";
+        render();
+        worker.execute(() -> {
+            String report;
+            String message;
+            try {
+                report = check.execute();
+                message = name + "已完成。";
+                AppDiagnostics.record("工具", message);
+            } catch (Exception error) {
+                report = error instanceof IOException && error.getMessage() != null
+                    ? error.getMessage() : "检测没有完成，可检查网络或输入后重试。";
+                message = name + "未完成。";
+            }
+            String body = report, status = message;
+            ui.post(() -> {
+                if (isDestroyed()) return;
+                busy = false;
+                logMessage = status;
+                render();
+                showText(name, body, false);
+            });
+        });
     }
 
     void render() {

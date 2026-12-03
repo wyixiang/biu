@@ -36,6 +36,11 @@ public final class TunnelService extends VpnService {
     static volatile Status status = new Status("已断开", false, false, Collections.emptyList(), "");
     private static volatile TunnelService activeService;
 
+    static Core diagnosticCore() {
+        var service = activeService;
+        return service == null || !status.connected ? null : service.core;
+    }
+
     static NodeLatencyCheck.Report probeProgress() {
         var service = activeService;
         return service == null ? null : service.checking;

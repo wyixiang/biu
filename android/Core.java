@@ -39,6 +39,8 @@ final class Core implements AutoCloseable {
     private static final String NOTICE = "^(剩余流量\\s*[:：]|距离下次重置剩余\\s*[:：]|套餐到期\\s*[:：]|官网\\s*[:：]?\\s*[a-zA-Z0-9-]+\\.)";
     final String secret;
     final int controller;
+    final String diagnosticSecret;
+    final int diagnosticPort;
     final Map<String, List<String>> routingModes;
     private Process auxiliaryProcess;
     private String exitStatus = "";
@@ -79,9 +81,13 @@ final class Core implements AutoCloseable {
         var randomSource = new SecureRandom();
         randomSource.nextBytes(random);
         secret = android.util.Base64.encodeToString(random, android.util.Base64.NO_WRAP);
+        randomSource.nextBytes(random);
+        diagnosticSecret = android.util.Base64.encodeToString(random, android.util.Base64.NO_WRAP);
         InetAddress loopback = InetAddress.getByName("127.0.0.1");
-        try (var listener = new ServerSocket(0, 1, loopback)) {
+        try (var listener = new ServerSocket(0, 1, loopback);
+             var diagnostics = tun == null ? null : new ServerSocket(0, 1, loopback)) {
             controller = listener.getLocalPort();
+            diagnosticPort = diagnostics == null ? 0 : diagnostics.getLocalPort();
         }
 
         File config = File.createTempFile("runtime-", ".json", home);
@@ -237,6 +243,9 @@ final class Core implements AutoCloseable {
         var rules = array(tun ? "MATCH,REJECT" : "MATCH,Tunnel");
         for (var entry : routingModes.values()) for (String rule : entry) rules.put(rule);
         value.put("rules", rules);
+        if (tun) value.put("listeners", new JSONArray().put(new JSONObject().put("type", "http")
+            .put("name", "diagnostics").put("listen", "127.0.0.1").put("port", diagnosticPort)
+            .put("users", new JSONArray().put(new JSONObject().put("username", "diagnostics").put("password", diagnosticSecret)))));
         if (tun) {
             value.put("geodata-mode", true);
             var tunnel = new JSONObject().put("enable", true).put("stack", "gvisor")
