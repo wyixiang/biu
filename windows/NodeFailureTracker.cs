@@ -73,11 +73,12 @@ internal sealed class NodeFailureTracker
         get { lock (gate) return state.Nodes.ContainsValue(Failure.Pending); }
     }
 
-    public bool TryBegin(DateTimeOffset now)
+    public bool TryBegin(DateTimeOffset now, bool poolUnavailable = false)
     {
         lock (gate)
         {
-            if (updating || !state.Nodes.ContainsValue(Failure.Pending)) return false;
+            if (path is null || updating || (!poolUnavailable && !state.Nodes.ContainsValue(Failure.Pending)))
+                return false;
             if (state.LastAttempt is { } last && now - last < Cooldown) return false;
             // Persist the entire batch before starting the request so a restart cannot replay it.
             var batch = new State(now, state.Nodes.ToDictionary(x => x.Key, _ => Failure.Attempted));

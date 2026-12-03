@@ -6,12 +6,15 @@ namespace PersonalTunnel;
 
 internal sealed class TunnelController : IDisposable
 {
+    static readonly TimeSpan SubscriptionRecoveryInterval = TimeSpan.FromMinutes(3);
     CoreSession? session;
     SystemProxy? systemProxy;
     readonly NodeOptimizer optimizer = new();
     readonly NodeFailureTracker failures = new();
     string? activeSubscription;
     string? healthUpdateNotice;
+    DateTimeOffset nextSubscriptionRecovery;
+    bool awaitingSubscriptionRecovery;
     bool CanRefreshActiveSubscription => !string.IsNullOrEmpty(activeSubscription) && activeSubscription == Subscription;
     internal string[]? LoadedIkerRules => session?.LoadedIkerRules;
     readonly LatencyReportRunner latencyReports = new();
@@ -173,6 +176,7 @@ internal sealed class TunnelController : IDisposable
     {
         profileVersion++;
         failures.Bind(Subscription);
+        if (!CanRefreshActiveSubscription) awaitingSubscriptionRecovery = false;
         if (session is null) ReadReportProfile();
         quota = CoreSession.LoadQuota(Subscription);
         profileInfo = ProfileDetails.WithPeriods(CoreSession.InspectProfile(Subscription), Subscription);
@@ -240,7 +244,11 @@ internal sealed class TunnelController : IDisposable
             throw;
         }
         routingMode = next;
-        if (next == "direct") CancelNodeProbe();
+        if (next == "direct")
+        {
+            CancelNodeProbe();
+            optimizer.ConfirmPoolOutage(false, false);
+        }
         return Result(true, $"分流策略已设为 {next}。");
     }
 
@@ -318,6 +326,7 @@ internal sealed class TunnelController : IDisposable
         else await active.Select(actual);
         selectedNode = node;
         activeNode = actual;
+        awaitingSubscriptionRecovery = false;
         automaticMember = null;
         nodeQuality = [];
         lastNodeCheck = null;
@@ -336,11 +345,12 @@ internal sealed class TunnelController : IDisposable
         if (routingMode == "direct") throw new TunnelException("直连策略没有代理节点可测速。");
         var active = RequireConnection();
         if (activeNode == CoreSession.Blocked) throw new TunnelException(RegionUnavailable());
+        var settings = NodeCheckSettings.Load();
         string? node = activeNode == CoreSession.Automatic ? await active.AutomaticMember(default) : activeNode;
         if (node is null || !nodes.Contains(node)) throw new TunnelException("尚未选中实际节点。");
-        int? latency = await NodeOptimizer.ReadDelay(active, node, default, manual: true);
+        int? latency = await NodeOptimizer.ReadDelay(active, node, default, manual: true, settings: settings);
         bool retry = !latency.HasValue && CanRefreshActiveSubscription;
-        if (retry) latency = await NodeOptimizer.ReadDelay(active, node, default, manual: true);
+        if (retry) latency = await NodeOptimizer.ReadDelay(active, node, default, manual: true, settings: settings);
         ObserveNodeHealth([(node, latency.HasValue, retry && !latency.HasValue)]);
         if (!latency.HasValue) throw new TunnelException("当前节点延迟测试失败或超时。");
         return Result(true, $"当前节点延迟 · {latency} ms") with { LatencyMs = latency };
@@ -374,7 +384,9 @@ internal sealed class TunnelController : IDisposable
         if (candidates.Length == 0) return Result(false, "当前范围内没有可测速的节点。");
         CancelNodeProbe();
         int version = profileVersion;
-        latencyReports.Start(candidates, region, CaptureMeasurementNode(current), node => current.ProbeLatency(node, default, manual: true),
+        var settings = NodeCheckSettings.Load();
+        latencyReports.Start(candidates, region, CaptureMeasurementNode(current),
+            node => current.ProbeLatency(node, default, manual: true, settings: settings),
             async (node, token) => await NodeOptimizer.DownloadSpeed(await current.SelectReportProbe(node, token), token),
             () => current == session && current.Active, CanRefreshActiveSubscription ? results =>
             {
@@ -382,7 +394,8 @@ internal sealed class TunnelController : IDisposable
                     ObserveNodeHealth(results);
             } : null, (samples, active) =>
             {
-                if (automaticAtStart && session == current && profileVersion == version) ObserveManualPerformance(samples, active);
+                if (automaticAtStart && session == current && profileVersion == version)
+                    ObserveManualPerformance(samples, active, settings);
             });
         return Result(true, $"正在测试 {candidates.Length} 个节点。") with { Report = Report };
     }
@@ -471,7 +484,7 @@ internal sealed class TunnelController : IDisposable
             catch { Message = "内核已退出，无法恢复 Windows 代理设置。"; }
             Changed?.Invoke();
         }
-        if (CanRefreshActiveSubscription && session is { Active: true } && !latencyReports.IsRunning &&
+        if (CanRefreshActiveSubscription && !awaitingSubscriptionRecovery && session is { Active: true } && !latencyReports.IsRunning &&
             nodeProbe is null && failures.Pending && failures.TryBegin(DateTimeOffset.Now))
         {
             _ = RefreshAfterNodeFailure();
@@ -555,6 +568,8 @@ internal sealed class TunnelController : IDisposable
                 }
             }
             else optimizer.SetRegion(region);
+            nextSubscriptionRecovery = DateTimeOffset.MinValue;
+            awaitingSubscriptionRecovery = false;
             nodeQuality = [];
             lastNodeCheck = null;
             nextNodeCheck = DateTimeOffset.Now;
@@ -572,10 +587,12 @@ internal sealed class TunnelController : IDisposable
             bool automatic = selectedNode == CoreSession.Automatic;
             bool confirm = CanRefreshActiveSubscription;
             int version = profileVersion;
+            var settings = NodeCheckSettings.Load();
             string? measuredMember = await CaptureMeasurementNode(current);
             var samples = automatic
-                ? await optimizer.Measure(current, nodes, measuredMember, pending.Token, confirmFailures: confirm)
-                : await optimizer.Measure(current, [currentNode], measuredMember, pending.Token, restrictRegion: false, confirmFailures: confirm);
+                ? await optimizer.Measure(current, nodes, measuredMember, pending.Token, confirmFailures: confirm, settings: settings)
+                : await optimizer.Measure(current, [currentNode], measuredMember, pending.Token,
+                    restrictRegion: false, confirmFailures: confirm, settings: settings);
             if (pending.IsCancellationRequested || session != current || !current.Active || activeNode != currentNode)
                 return;
             if (Busy)
@@ -585,21 +602,27 @@ internal sealed class TunnelController : IDisposable
             }
 
             var now = DateTimeOffset.Now;
-            if (confirm && version == profileVersion)
+            bool sameSubscription = confirm && version == profileVersion;
+            if (sameSubscription)
                 ObserveNodeHealth(samples.Select(s => (s.Name, s.LatencyMs.HasValue, !s.LatencyMs.HasValue)).ToArray());
             nodeQuality = samples;
             lastNodeCheck = now;
             Changed?.Invoke();
             if (!automatic)
             {
-                nextNodeCheck = now.AddMinutes(30);
+                nextNodeCheck = now + settings.NormalInterval;
                 return;
             }
-            var decision = optimizer.Evaluate(samples, currentNode, now);
-            nextNodeCheck = now + decision.NextCheck;
+            bool noReachableNodes = sameSubscription && samples.All(sample => sample.LatencyMs is null);
+            bool outageConfirmed = optimizer.ConfirmPoolOutage(noReachableNodes,
+                currentNode == CoreSession.Blocked || samples.Length == 0);
+            if (outageConfirmed && await TryRecoverSubscription(current, now)) return;
+
+            var decision = optimizer.Evaluate(samples, currentNode, now, settings);
+            nextNodeCheck = now + (noReachableNodes ? SubscriptionRecoveryInterval : decision.NextCheck);
             if (decision.SwitchTo is { } node)
             {
-                await Run("正在应用自动选节点结果…", async () =>
+                var switched = await Run("正在应用自动选节点结果…", async () =>
                 {
                     if (node == CoreSession.Blocked) await current.BlockTunnelConnections();
                     else await current.Select(node, pending.Token);
@@ -608,6 +631,11 @@ internal sealed class TunnelController : IDisposable
                     return Result(true, node == CoreSession.Blocked ? RegionUnavailable()
                         : node == CoreSession.Automatic ? "暂时使用自动后备节点。" : $"自动选择 · {node}");
                 }, "暂时无法应用自动选节点结果。");
+                if (switched.Ok && awaitingSubscriptionRecovery && node is not (CoreSession.Blocked or CoreSession.Automatic))
+                {
+                    awaitingSubscriptionRecovery = false;
+                    RecordSubscriptionEvent("已使用新订阅中的可用节点恢复代理");
+                }
             }
         }
         catch (OperationCanceledException) when (pending.IsCancellationRequested) { }
@@ -625,6 +653,46 @@ internal sealed class TunnelController : IDisposable
         previous?.Cancel();
     }
 
+    async Task<bool> TryRecoverSubscription(CoreSession current, DateTimeOffset now)
+    {
+        if (now < nextSubscriptionRecovery) return false;
+        bool download = !File.Exists(CoreSession.PendingProvider);
+        if (download && !failures.TryBegin(now, poolUnavailable: true)) return false;
+
+        nextSubscriptionRecovery = now + SubscriptionRecoveryInterval;
+        try
+        {
+            var result = await Run("当前选区无可用节点，正在尝试恢复代理…", async () =>
+            {
+                if (download) await ImportSubscription(Subscription);
+
+                // Keep the traffic selector on REJECT while both provider lists change.
+                await current.Select(CoreSession.Blocked);
+                activeNode = CoreSession.Blocked;
+                automaticMember = null;
+                try { nodes = await current.ApplyPendingProvider(); }
+                catch (ProviderReloadException)
+                {
+                    nodes = [];
+                    nodeQuality = [];
+                    lastNodeCheck = null;
+                    throw;
+                }
+
+                optimizer.Reset();
+                nodeQuality = [];
+                lastNodeCheck = null;
+                awaitingSubscriptionRecovery = true;
+                nextNodeCheck = DateTimeOffset.Now;
+                return Result(true, "已在线加载新订阅，将重新检测当前选区");
+            }, "在线恢复失败，将继续检测当前选区");
+            if (!result.Ok) nextNodeCheck = DateTimeOffset.Now + SubscriptionRecoveryInterval;
+            RecordSubscriptionEvent($"当前选区无可用节点 · {result.Message}");
+            return result.Ok || activeNode == CoreSession.Blocked;
+        }
+        finally { if (download) failures.Finish(); }
+    }
+
     void ObserveNodeHealth(IReadOnlyList<(string Name, bool Healthy, bool ConfirmedByRetry)> results)
     {
         if (!CanRefreshActiveSubscription) return;
@@ -636,12 +704,12 @@ internal sealed class TunnelController : IDisposable
         }
     }
 
-    void ObserveManualPerformance(NodeMeasurement[] samples, string? activeAtStart)
+    void ObserveManualPerformance(NodeMeasurement[] samples, string? activeAtStart, NodeCheckSettings settings)
     {
         if (selectedNode != CoreSession.Automatic || routingMode == "direct" || activeAtStart is null ||
             (activeNode == CoreSession.Automatic ? automaticMember : activeNode) != activeAtStart) return;
         var now = DateTimeOffset.Now;
-        if (optimizer.ObserveManualRound(samples, activeAtStart, now))
+        if (optimizer.ObserveManualRound(samples, activeAtStart, now, settings))
         {
             var check = now.AddMinutes(3);
             if (check < nextNodeCheck) nextNodeCheck = check;
@@ -655,20 +723,25 @@ internal sealed class TunnelController : IDisposable
         try
         {
             var result = await Run("已确认有节点失效，正在更新订阅…", () => ImportSubscription(Subscription), "节点失效后自动更新订阅失败。");
-            var now = DateTimeOffset.Now;
-            healthUpdateNotice = $"{now:MM-dd HH:mm}  发现失效节点 · " +
-                (result.Ok ? "订阅已更新，下次连接生效" : "更新失败，可在管理订阅中重试");
-            Message = healthUpdateNotice;
-            Changed?.Invoke();
-            try
-            {
-                Directory.CreateDirectory(RoutingLog.DirectoryPath);
-                File.AppendAllText(Path.Combine(RoutingLog.DirectoryPath, $"subscription-updates-{now:yyyy-MM}.log"),
-                    healthUpdateNotice + Environment.NewLine);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            RecordSubscriptionEvent("发现失效节点 · " +
+                (result.Ok ? "新订阅已保存，当前连接继续使用已加载节点" : "更新失败，可在管理订阅中重试"));
         }
         finally { failures.Finish(); }
+    }
+
+    void RecordSubscriptionEvent(string text)
+    {
+        var now = DateTimeOffset.Now;
+        healthUpdateNotice = $"{now:MM-dd HH:mm}  {text}";
+        Message = healthUpdateNotice;
+        Changed?.Invoke();
+        try
+        {
+            Directory.CreateDirectory(RoutingLog.DirectoryPath);
+            File.AppendAllText(Path.Combine(RoutingLog.DirectoryPath, $"subscription-updates-{now:yyyy-MM}.log"),
+                healthUpdateNotice + Environment.NewLine);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
     internal string CheckScheduleText()
@@ -690,6 +763,8 @@ internal sealed class TunnelController : IDisposable
         DownloadBytesPerSecond = UploadBytesPerSecond = null;
         automaticMember = null;
         nextMemberRead = DateTimeOffset.MinValue;
+        nextSubscriptionRecovery = DateTimeOffset.MinValue;
+        awaitingSubscriptionRecovery = false;
         try
         {
             if (systemProxy is null) SystemProxy.Recover();

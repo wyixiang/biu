@@ -17,13 +17,13 @@ internal sealed class CoreSession : IDisposable
     public const string Group = "Tunnel";
     public const string Automatic = "Automatic";
     public const string Blocked = "REJECT";
+    const string MainProvider = "profile";
     const string ProbeGroup = "PersonalTunnelProbe";
     const string ReportGroup = "PersonalTunnelReport";
     const string ReportProvider = "manual-latency";
     const string ProbeUser = "probe";
     // Some providers encode account notices as placeholder proxies in the subscription.
     internal const string ProviderNotice = @"^(剩余流量\s*[:：]|距离下次重置剩余\s*[:：]|套餐到期\s*[:：]|官网\s*[:：]?\s*[a-zA-Z0-9-]+\.)";
-    const string Probe = "https://www.gstatic.com/generate_204";
     public const string Agent = "Clash.Meta/1.19.34";
     public static readonly string Home = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PersonalTunnel");
@@ -182,12 +182,7 @@ internal sealed class CoreSession : IDisposable
                     if (res.IsSuccessStatusCode)
                     {
                         using var json = JsonDocument.Parse(await res.Content.ReadAsStringAsync(timeout.Token));
-                        var nodes = json.RootElement.GetProperty("all").EnumerateArray()
-                            .Select(x => x.GetString()).OfType<string>()
-                            .Where(x => x is not ("COMPATIBLE" or Blocked)).ToArray();
-                        if (nodes.Length < 2)
-                            throw new TunnelException("没有读取到节点。请导入 ClashMeta YAML 节点列表。");
-                        return nodes;
+                        return NodeNames(json.RootElement);
                     }
                 }
                 catch (HttpRequestException) { }
@@ -203,6 +198,82 @@ internal sealed class CoreSession : IDisposable
     }
 
     public Task Select(string name, CancellationToken cancellation = default) => Select(Group, name, cancellation);
+
+    static string[] NodeNames(JsonElement selector)
+    {
+        var names = selector.GetProperty("all").EnumerateArray()
+            .Select(x => x.GetString()).OfType<string>()
+            .Where(x => x is not ("COMPATIBLE" or Blocked)).ToArray();
+        if (names.Length < 2)
+            throw new TunnelException("没有读取到节点。请导入 ClashMeta YAML 节点列表。");
+        return names;
+    }
+
+    async Task<JsonDocument> ReadTunnelGroup()
+    {
+        using var response = await api.GetAsync($"proxies/{Group}");
+        response.EnsureSuccessStatusCode();
+        return JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+    }
+
+    // The controller pauses traffic through the selector and drains probes before calling this.
+    // Each Mihomo provider has its own parsed nodes and health state even though both read one file.
+    public async Task<string[]> ApplyPendingProvider()
+    {
+        using (var selector = await ReadTunnelGroup())
+        {
+            if (selector.RootElement.GetProperty("now").GetString() != Blocked)
+                throw new TunnelException("节点流量仍在运行，暂不能载入待应用订阅。");
+        }
+
+        var staged = Path.Combine(Home, $"provider-update-{Guid.NewGuid():N}.yaml");
+        var backup = staged + ".bak";
+        try
+        {
+            File.Copy(PendingProvider, staged);
+            try
+            {
+                File.Replace(staged, Provider, backup);
+                await ReloadProviderPair();
+                using var selector = await ReadTunnelGroup();
+                var nodes = NodeNames(selector.RootElement);
+                File.Delete(PendingProvider);
+                DeleteUpdateFile(backup);
+                return nodes;
+            }
+            catch (Exception) when (File.Exists(backup))
+            {
+                try
+                {
+                    File.Move(backup, Provider, overwrite: true);
+                    await ReloadProviderPair();
+                }
+                catch (Exception)
+                {
+                    throw new ProviderReloadException();
+                }
+                throw new TunnelException("新订阅在线加载失败，已恢复旧列表并保留待应用订阅。");
+            }
+        }
+        finally
+        {
+            DeleteUpdateFile(staged);
+        }
+    }
+
+    Task ReloadProviderPair() => Task.WhenAll(ReloadProvider(MainProvider), ReloadProvider(ReportProvider));
+
+    async Task ReloadProvider(string name)
+    {
+        using var response = await api.PutAsync($"providers/proxies/{name}", null);
+        response.EnsureSuccessStatusCode();
+    }
+
+    static void DeleteUpdateFile(string path)
+    {
+        try { File.Delete(path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
 
     public async Task BlockTunnelConnections()
     {
@@ -296,17 +367,20 @@ internal sealed class CoreSession : IDisposable
 
     public async Task<int> Latency()
     {
-        using var res = await api.GetAsync($"proxies/{Group}/delay?timeout=5000&url={Uri.EscapeDataString(Probe)}");
+        var probe = NodeCheckSettings.Load();
+        using var res = await api.GetAsync($"proxies/{Group}/delay?timeout={probe.TimeoutMs}&url={Uri.EscapeDataString(probe.HealthCheckUrl)}");
         res.EnsureSuccessStatusCode();
         using var json = JsonDocument.Parse(await res.Content.ReadAsStringAsync());
         return json.RootElement.GetProperty("delay").GetInt32();
     }
 
-    public async Task<int?> ProbeLatency(string node, CancellationToken cancellation, bool manual = false)
+    public async Task<int?> ProbeLatency(string node, CancellationToken cancellation, bool manual = false,
+        NodeCheckSettings? settings = null)
     {
-        var proxy = $"providers/proxies/{(manual ? ReportProvider : "profile")}/{Uri.EscapeDataString(node)}";
+        var probe = settings ?? NodeCheckSettings.Load();
+        var proxy = $"providers/proxies/{(manual ? ReportProvider : MainProvider)}/{Uri.EscapeDataString(node)}";
         var path = proxy + "/healthcheck" +
-            $"?timeout=3500&expected=204&url={Uri.EscapeDataString(Probe)}";
+            $"?timeout={probe.TimeoutMs}&expected=204&url={Uri.EscapeDataString(probe.HealthCheckUrl)}";
         using var res = await api.GetAsync(path, cancellation);
         if (manual && res.StatusCode is HttpStatusCode.GatewayTimeout or HttpStatusCode.RequestTimeout)
             throw new TimeoutException();
@@ -323,7 +397,7 @@ internal sealed class CoreSession : IDisposable
         using var health = JsonDocument.Parse(await details.Content.ReadAsStringAsync(cancellation));
         return health.RootElement.ValueKind == JsonValueKind.Object &&
             health.RootElement.TryGetProperty("extra", out var extra) && extra.ValueKind == JsonValueKind.Object &&
-            extra.TryGetProperty(Probe, out var test) && test.ValueKind == JsonValueKind.Object &&
+            extra.TryGetProperty(probe.HealthCheckUrl, out var test) && test.ValueKind == JsonValueKind.Object &&
             test.TryGetProperty("alive", out var alive) && alive.ValueKind == JsonValueKind.True ? ms : null;
     }
 
@@ -383,13 +457,14 @@ internal sealed class CoreSession : IDisposable
         {
             // Mihomo falls back to the first member if a selected provider node disappears.
             new Dictionary<string, object> { ["name"] = Group, ["type"] = "select", ["proxies"] = new[] { Blocked, Automatic },
-                ["use"] = new[] { "profile" }, ["exclude-filter"] = ProviderNotice },
-            new Dictionary<string, object> { ["name"] = Automatic, ["type"] = "url-test", ["use"] = new[] { "profile" },
+                ["use"] = new[] { MainProvider }, ["exclude-filter"] = ProviderNotice },
+            new Dictionary<string, object> { ["name"] = Automatic, ["type"] = "url-test", ["use"] = new[] { MainProvider },
                 // The app schedules region-filtered probes. A positive interval makes Mihomo probe the whole provider.
-                ["url"] = Probe, ["expected-status"] = "204", ["interval"] = 0, ["tolerance"] = 50, ["exclude-filter"] = ProviderNotice,
+                ["url"] = NodeCheckSettings.Load().HealthCheckUrl, ["expected-status"] = "204", ["interval"] = 0,
+                ["tolerance"] = 50, ["exclude-filter"] = ProviderNotice,
                 ["empty-fallback"] = Blocked }
         };
-        var providers = new Dictionary<string, object> { ["profile"] = new { type = "file", path = provider } };
+        var providers = new Dictionary<string, object> { [MainProvider] = new { type = "file", path = provider } };
         // Each provider owns its own Mihomo health history. The manual report must not
         // change the history consulted by the active url-test group.
         if (!auxiliary) providers[ReportProvider] = new { type = "file", path = provider };
@@ -411,7 +486,7 @@ internal sealed class CoreSession : IDisposable
         };
         if (!auxiliary)
         {
-            groups.Add(new { name = ProbeGroup, type = "select", use = new[] { "profile" }, hidden = true });
+            groups.Add(new { name = ProbeGroup, type = "select", use = new[] { MainProvider }, hidden = true });
             groups.Add(new { name = ReportGroup, type = "select", use = new[] { ReportProvider }, hidden = true });
             config["listeners"] = new[]
             {
@@ -453,3 +528,5 @@ internal sealed class CoreSession : IDisposable
 }
 
 internal sealed class TunnelException(string message) : Exception(message);
+
+internal sealed class ProviderReloadException() : Exception("无法确认内核已恢复旧节点列表。");

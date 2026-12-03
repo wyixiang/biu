@@ -12,7 +12,6 @@ internal sealed record NodeDecision(string? SwitchTo, TimeSpan NextCheck);
 internal sealed partial class NodeOptimizer
 {
     const int SampleBytes = 512 * 1024;
-    static readonly TimeSpan NormalInterval = TimeSpan.FromMinutes(30);
     static readonly TimeSpan FailureInterval = TimeSpan.FromMinutes(3);
     static readonly TimeSpan MinimumDwell = TimeSpan.FromMinutes(90);
     static string RegionPath => Path.Combine(CoreSession.Home, "auto-region.txt");
@@ -21,8 +20,9 @@ internal sealed partial class NodeOptimizer
     DateTimeOffset lastSwitch = DateTimeOffset.MinValue;
     string? challenger;
     bool awaitingFirstMeasurement;
-    int misses, outages;
+    int misses, outages, poolOutages;
     (string Active, string Better, DateTimeOffset Since)? severe;
+    (string Url, int TimeoutMs)? lastHealthCriteria;
 
     public string Region { get; private set; } = ReadSetting(RegionPath) switch
     {
@@ -42,13 +42,15 @@ internal sealed partial class NodeOptimizer
         "japan" => "日本", "us" => "美国", _ => "全部地区"
     };
 
-    public bool Matches(string name)
+    public bool Matches(string name) => MatchesRegion(name, Region);
+
+    public static bool MatchesRegion(string name, string region)
     {
         if (name is CoreSession.Automatic or CoreSession.Blocked) return false;
-        if (Region == "any") return true;
+        if (region == "any") return true;
         var label = name.Normalize(System.Text.NormalizationForm.FormKC);
         bool japan = JapanName().IsMatch(label), us = UsName().IsMatch(label);
-        return Region == "japan" ? japan && !us : us && !japan;
+        return region == "japan" ? japan && !us : us && !japan;
     }
 
     public void SetRegion(string region)
@@ -71,9 +73,10 @@ internal sealed partial class NodeOptimizer
             lastSwitch = now;
             return saved;
         }
+        if (!names.Any(Matches)) return CoreSession.Blocked;
         if (Region == "any") return CoreSession.Automatic;
         awaitingFirstMeasurement = true;
-        return names.FirstOrDefault(Matches) ?? CoreSession.Blocked;
+        return names.First(Matches);
     }
 
     public void Switched(string name, DateTimeOffset now)
@@ -91,13 +94,35 @@ internal sealed partial class NodeOptimizer
         challenger = null;
         awaitingFirstMeasurement = false;
         severe = null;
-        misses = outages = 0;
+        misses = outages = poolOutages = 0;
     }
 
-    public bool ObserveManualRound(NodeMeasurement[] samples, string active, DateTimeOffset now)
+    public bool ConfirmPoolOutage(bool noReachableNodes, bool blockedOrEmpty)
     {
+        if (!noReachableNodes)
+        {
+            poolOutages = 0;
+            return false;
+        }
+        return blockedOrEmpty || ++poolOutages >= 2;
+    }
+
+    public bool ObserveManualRound(NodeMeasurement[] samples, string active, DateTimeOffset now, NodeCheckSettings? settings = null)
+    {
+        SetHealthCriteria(settings ?? NodeCheckSettings.Load());
         // A manual round can request confirmation. Only Evaluate acts on a second observation.
         return TrackSevere(samples, active, now) is not null;
+    }
+
+    void SetHealthCriteria(NodeCheckSettings settings)
+    {
+        var criteria = (settings.HealthCheckUrl, settings.TimeoutMs);
+        if (lastHealthCriteria == criteria) return;
+        lastHealthCriteria = criteria;
+        // A different endpoint or timeout must begin a fresh series of comparable probes.
+        challenger = null;
+        severe = null;
+        misses = outages = poolOutages = 0;
     }
 
     (string Active, string Better, DateTimeOffset Since)? TrackSevere(NodeMeasurement[] samples, string active, DateTimeOffset now)
@@ -117,22 +142,33 @@ internal sealed partial class NodeOptimizer
         return severe;
     }
 
-    public NodeDecision Evaluate(NodeMeasurement[] samples, string active, DateTimeOffset now)
+    public NodeDecision Evaluate(NodeMeasurement[] samples, string active, DateTimeOffset now, NodeCheckSettings? settings = null)
     {
+        var round = settings ?? NodeCheckSettings.Load();
+        SetHealthCriteria(round);
+        var normalInterval = round.NormalInterval;
         var incumbent = samples.FirstOrDefault(x => x.Name == active);
         var warning = TrackSevere(samples, active, now);
         var eligible = samples.Where(x => Matches(x.Name) && x.LatencyMs is > 0 && x.DownloadMbps is > 0).ToArray();
         if (eligible.Length == 0)
         {
-            if (active == CoreSession.Blocked) return new(null, FailureInterval);
+            if (active == CoreSession.Blocked || incumbent is { LatencyMs: null })
+            {
+                var reachable = samples.Where(x => Matches(x.Name) && x.LatencyMs is > 0)
+                    .OrderBy(x => x.LatencyMs).ThenBy(x => x.Name, StringComparer.Ordinal).FirstOrDefault();
+                if (reachable is not null)
+                    return active == CoreSession.Blocked || ++outages >= 2
+                        ? new(reachable.Name, normalInterval) : new(null, FailureInterval);
+                if (active == CoreSession.Blocked) return new(null, FailureInterval);
+            }
             if (Region != "any" && !Matches(active)) return new(CoreSession.Blocked, FailureInterval);
             if (active == CoreSession.Automatic || incumbent is null || incumbent.LatencyMs is > 0)
             {
                 outages = misses = 0;
-                return new(null, NormalInterval);
+                return new(null, normalInterval);
             }
             if (++outages < 2) return new(null, FailureInterval);
-            return Region == "any" ? new(CoreSession.Automatic, NormalInterval) : new(CoreSession.Blocked, FailureInterval);
+            return Region == "any" ? new(CoreSession.Automatic, normalInterval) : new(CoreSession.Blocked, FailureInterval);
         }
 
         double fastest = eligible.Max(x => x.DownloadMbps!.Value);
@@ -142,15 +178,15 @@ internal sealed partial class NodeOptimizer
             .OrderByDescending(x => x.Score).ThenBy(x => x.Measurement.LatencyMs)
             .ThenBy(x => x.Measurement.Name, StringComparer.Ordinal).ToArray();
         var leader = ranking[0];
-        if (awaitingFirstMeasurement || !Matches(active)) return new(leader.Measurement.Name, NormalInterval);
+        if (awaitingFirstMeasurement || !Matches(active)) return new(leader.Measurement.Name, normalInterval);
 
         if (warning is { } confirmed)
         {
             var untilConfirmation = confirmed.Since + FailureInterval - now;
-            return untilConfirmation <= TimeSpan.Zero ? new(confirmed.Better, NormalInterval) : new(null, untilConfirmation);
+            return untilConfirmation <= TimeSpan.Zero ? new(confirmed.Better, normalInterval) : new(null, untilConfirmation);
         }
         if (incumbent is not null && incumbent.LatencyMs is null)
-            return ++outages >= 2 ? new(leader.Measurement.Name, NormalInterval) : new(null, FailureInterval);
+            return ++outages >= 2 ? new(leader.Measurement.Name, normalInterval) : new(null, FailureInterval);
 
         outages = 0;
         int rank = Array.FindIndex(ranking, x => x.Measurement.Name == active);
@@ -159,13 +195,13 @@ internal sealed partial class NodeOptimizer
         {
             misses = 0;
             challenger = null;
-            return new(null, NormalInterval);
+            return new(null, normalInterval);
         }
 
         if (incumbent is null || incumbent.SpeedStatus == "not-ranked")
         {
             misses = 0;
-            return new(null, NormalInterval);
+            return new(null, normalInterval);
         }
         if (challenger != leader.Measurement.Name)
         {
@@ -173,8 +209,8 @@ internal sealed partial class NodeOptimizer
             misses = 0;
         }
         return ++misses >= 3 && now - lastSwitch >= MinimumDwell
-            ? new(leader.Measurement.Name, NormalInterval)
-            : new(null, NormalInterval);
+            ? new(leader.Measurement.Name, normalInterval)
+            : new(null, normalInterval);
     }
 
     internal static string[] SpeedCandidates(IEnumerable<(string Name, int LatencyMs)> reachable, string? active)
@@ -187,8 +223,10 @@ internal sealed partial class NodeOptimizer
     }
 
     public async Task<NodeMeasurement[]> Measure(CoreSession core, string[] names, string? active, CancellationToken cancellation,
-        bool restrictRegion = true, bool confirmFailures = false)
+        bool restrictRegion = true, bool confirmFailures = false, NodeCheckSettings? settings = null)
     {
+        var round = settings ?? NodeCheckSettings.Load();
+        if (restrictRegion) SetHealthCriteria(round);
         var candidates = names.Where(x => x is not (CoreSession.Automatic or CoreSession.Blocked) && (!restrictRegion || Matches(x)))
             .Distinct(StringComparer.Ordinal).ToArray();
         var latencies = new ConcurrentDictionary<string, int>();
@@ -196,11 +234,11 @@ internal sealed partial class NodeOptimizer
             new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = cancellation },
             async (candidate, token) =>
             {
-                var latency = await ReadDelay(core, candidate, token);
+                var latency = await ReadDelay(core, candidate, token, settings: round);
                 if (!latency.HasValue && confirmFailures)
                 {
                     await Task.Delay(350, token);
-                    latency = await ReadDelay(core, candidate, token);
+                    latency = await ReadDelay(core, candidate, token, settings: round);
                 }
                 if (latency.HasValue) latencies[candidate] = latency.Value;
             });
@@ -229,9 +267,10 @@ internal sealed partial class NodeOptimizer
         }).ToArray();
     }
 
-    internal static async Task<int?> ReadDelay(CoreSession core, string name, CancellationToken token, bool manual = false)
+    internal static async Task<int?> ReadDelay(CoreSession core, string name, CancellationToken token,
+        bool manual = false, NodeCheckSettings? settings = null)
     {
-        try { return await core.ProbeLatency(name, token, manual: manual); }
+        try { return await core.ProbeLatency(name, token, manual, settings); }
         catch (HttpRequestException) { return null; }
         catch (TimeoutException) { return null; }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { return null; }
