@@ -1,29 +1,29 @@
-# 私用隧道 0.3.0
+# biu
 
 Windows 和 Android 共用 Mihomo v1.19.34 内核。两端支持 ClashMeta HTTPS 订阅或本地 YAML、手动更新、自动选节点、手动切换和节点延迟测试。
 
 ## 开始使用
 
-1. 在「站点识别码或订阅链接」输入 `youtu`，继续并在悠兔官网窗口登录。Windows 版会在官网首页生成订阅时自动接收并校验节点。也可以在官网「订阅与导入」中选择电脑软件，点 ClashMeta 的「一键导入」。Android 使用官网的「一键导入」。
-2. 也可粘贴面板提供的 ClashMeta HTTPS 订阅链接，或者通过「导入 YAML」打开本地配置。工具读取 YAML 中的 `proxies` 节点，使用内置分流规则。
-3. 导入后连接，再选择「自动选择」或指定节点。
+1. 粘贴服务商提供的 ClashMeta HTTPS 订阅链接，或者通过「导入 YAML」打开本地配置。工具读取 YAML 中的 `proxies` 节点，使用内置分流策略。
+2. 导入后连接，再选择「自动选择」或指定节点。
 
 ### Windows x64
 
-把 ZIP 解压到普通用户目录，运行 `Windows/PersonalTunnel.exe`。程序需要 Microsoft .NET 10 Desktop Runtime (x64)。官网登录窗口需要 Microsoft Edge WebView2 Runtime。
+把 ZIP 解压到普通用户目录，运行 `Windows/PersonalTunnel.exe`。程序需要 Microsoft .NET 10 Desktop Runtime (x64)。
 
 默认使用 Windows 系统代理，覆盖遵循系统代理的应用。需要接管系统流量时，断开连接，选择 TUN 并按 Windows 提示授权。关闭主窗口会收起界面并保留连接。单击任务栏上的小梯子状态卡可重新打开窗口；右键选择「断开并退出」可结束程序。上次异常退出后，重新打开会尝试恢复原来的 Windows 代理设置。
 
 任务栏状态卡显示实际节点名、最近一次节点测速的延迟（ms）与下载带宽（Mbps），右侧显示 Mihomo 当前处理的下载和上传速率（B/s、KB/s 或 MB/s）。无读数时显示「—」。自动模式与手选节点均会测速。卡片优先放在 AI 用量小工具旁的任务栏空位，可在右键菜单中调整位置。连接中也能导入或更新订阅，校验成功后保存，下次连接时使用新配置。
 
-连接首页可查看本期剩余流量，管理订阅页另列出来源、节点数和配置更新时间。在线订阅根据服务商提供的订阅头和配置提示读取用量、流量重置和到期日；后台约每 30 分钟刷新，也可手动刷新。在线地址加密保存。流量用 GiB 显示（1 GiB = 1,073,741,824 字节）。付费周期与流量周期可按订阅单独标注。
+主面板集中显示连接、实时流量、分流策略和订阅余量。选择节点、节点测速、查看规则和管理订阅都从主面板的按钮进入。在「选择节点」里可以搜索和按延迟排序，节点旁显示延迟与下载测速结果。仅限日本或美国时，列表先按所选地区筛选。「显示全部」只改变列表显示，仍可手动使用其他地区的节点。
+
+管理订阅页另列出来源、节点数和配置更新时间。在线订阅根据服务商提供的订阅头和配置提示读取用量、流量重置和到期日；后台约每 30 分钟刷新，也可手动刷新。在线地址加密保存。流量用 GiB 显示（1 GiB = 1,073,741,824 字节）。付费周期与流量周期可按订阅单独标注。
 
 #### Windows 命令行
 
 将 `PersonalTunnel.Cli.exe` 与 `PersonalTunnel.exe` 放在同一个目录。在终端执行下列命令即可使用。CLI 会连接现有客户端，或在后台启动客户端。关闭终端后，已连接的隧道可以继续运行。
 
 ```powershell
-.\PersonalTunnel.Cli.exe login youtu
 .\PersonalTunnel.Cli.exe status
 .\PersonalTunnel.Cli.exe import --yaml .\profile.yaml
 .\PersonalTunnel.Cli.exe update
@@ -44,7 +44,7 @@ Windows 和 Android 共用 Mihomo v1.19.34 内核。两端支持 ClashMeta HTTPS
 
 在主窗口点「节点测速」可查看本轮进度和最近完成的结果。自动选择时按本机选区测试，手动选节点时可比较整个订阅。先测所有候选节点的 HTTPS 延迟。对可连通节点按延迟排名，取前 30%（向上取整），加上开测时可达的当前节点，逐个测下载速度，每个最多下载 512 KiB。结果表可按延迟或下载速度排序，并区分未入围、失败和超时。关闭窗口或重新打开程序后仍可查看最近一次完整手测。同一在线订阅更新后保留历史，本地 YAML 的历史按文件内容匹配。命令行使用 `latency start` 启动、`latency status` 查看、`latency cancel` 停止。
 
-`login youtu` 打开网页登录窗口，导入后即可用 CLI 连接。可以通过 `import --url-stdin` 从标准输入传入已获取的 HTTPS 订阅地址。操作结果以 JSON 返回。退出码 0 为成功、1 为操作失败、2 为参数错误、3 为通信失败。用 `show` 打开窗口，用 `shutdown` 断开并退出客户端。使用 TUN 时，先退出当前实例，再在管理员终端执行 `connect --tun`，后续 CLI 命令也从该权限级别运行。
+可以通过 `import --url-stdin` 从标准输入传入已获取的 HTTPS 订阅地址，导入后用 CLI 连接。操作结果以 JSON 返回。退出码 0 为成功、1 为操作失败、2 为参数错误、3 为通信失败。用 `show` 打开窗口，用 `shutdown` 断开并退出客户端。使用 TUN 时，先退出当前实例，再在管理员终端执行 `connect --tun`，后续 CLI 命令也从该权限级别运行。
 
 #### Windows 分流和自动选节点
 
@@ -61,7 +61,37 @@ Windows 和 Android 共用 Mihomo v1.19.34 内核。两端支持 ClashMeta HTTPS
 
 在「路由策略」旁点「查看规则」可按实际匹配顺序阅读规则，查看本机例外文本或查找内置开源规则集的具体条目。连接期间，ikerRule 的生效规则取自当前内核启动时使用的配置。
 
+ikerRule 由独立的 [公开共享配置](https://github.com/wyixiang/ikerRule/blob/main/rules/ikerRule.yaml) 提供。应用优先读取用户数据目录中已通过校验的版本，也随发行包提供一份初始配置。查看规则页的「ikerRule 共享配置」提供当前保存的原文，方便和连接正在使用的规则比较。在其它应用接入时，按原顺序合并整个 `rules` 列表，并根据需要映射 `PROXY` 组名。[共享配置接入说明](rules/README.md)
+
+```powershell
+.\PersonalTunnel.Cli.exe rules list --iker-config
+.\PersonalTunnel.Cli.exe rules check --config .\rules\ikerRule.yaml
+.\PersonalTunnel.Cli.exe rules update --file .\rules\ikerRule.yaml
+.\PersonalTunnel.Cli.exe rules update --github
+```
+
+`rules update --github` 可直接读取公开规则。发布者使用 `rules publish --file <路径> --github-token-stdin` 校验并发布共享配置，发布令牌通过标准输入传入，需有公开规则仓库的 `Contents: Read and write` 权限。发布只修改 `wyixiang/ikerRule` 的 `main` 分支上的 `rules/ikerRule.yaml`，检测到远端并发修改时会失败。多人编辑时可加 `--expect-sha <文件 SHA>`，使用开始修改前在公开规则仓库取得的版本防止旧稿覆盖新规则。Windows 保存新配置后在下次连接读取。
+
 本机例外文件为 `%LOCALAPPDATA%\PersonalTunnel\routing-overrides.txt`。每行可写 `DOMAIN`、`DOMAIN-SUFFIX`、`IP-CIDR` 或 `IP-CIDR6`，后接目标和 `DIRECT` 或 `PROXY`。以 `#` 开头的行是注释。用 `rules check --file <路径>` 校验候选文件，例外在下次连接时生效。路由日志在同一目录的 `logs` 下，按日生成 JSONL，记录目标域名或 IP、命中规则、出口和连接结果。日志去除 URL 路径和查询参数，保留 14 天，每天约 8 MB 上限。
+
+在每台机器将日志摘要导出到同一个审核目录，再从一台机器运行合并。共享目录可用 Windows 网络共享，或者将各机器导出的摘要复制到审核机的 `%LOCALAPPDATA%\PersonalTunnel\audit-inbox`。第二次导出会更新该机器自己的摘要。合并结果以 JSON 返回，包含每条统计的样本数、机器数和天数。审核机的任务可通过 `IKERRULE_AUDIT_SHARED_DIR` 指定共享目录。
+
+```powershell
+.\PersonalTunnel.Cli.exe logs export --dir '\\server\iker-audit' --days 7
+.\PersonalTunnel.Cli.exe logs merge --dir '\\server\iker-audit' --days 7
+```
+
+Windows 的常规测速配置可按机器编辑 `%LOCALAPPDATA%\PersonalTunnel\node-check.json`。下方是默认值。常规间隔可设置为 5 至 180 分钟，单次节点延迟探测超时可设置为 1000 至 8000 ms。健康检测地址必须是无账户信息的 HTTPS 网址，且探测成功时返回 HTTP 204。
+
+```json
+{
+  "intervalMinutes": 30,
+  "healthCheckUrl": "https://www.gstatic.com/generate_204",
+  "timeoutMs": 3500
+}
+```
+
+每轮测速开始时读取一次文件。本轮继续使用启动时的值，重新连接后内核的自动后备组读取新的检测地址。缺省字段和无效文件使用默认值，故障及性能下降复测间隔仍为 3 分钟。
 
 自动选区保存在本机。`auto-region any`（默认）允许全部地区，`auto-region japan` 仅限日本，`auto-region us` 仅限美国。地区按订阅中的节点名称识别。无匹配节点或连续探测后确认本区节点不可用时，隧道保持连接，需要代理的请求会被拦截。在线切换自动选区时会暂停代理约 5 秒并关闭旧代理连接，分流规则指定的直连继续使用。手动选择可使用其他地区的节点。
 
@@ -69,17 +99,23 @@ Windows 和 Android 共用 Mihomo v1.19.34 内核。两端支持 ClashMeta HTTPS
 
 当前节点表现接近领先者时继续使用。常规切换要求同一候选连续三轮领先，且距上次切换至少 90 分钟。若当前节点的延迟至少是另一个节点的 1.8 倍且高出至少 100 ms，同时下载速度至多是它的一半且低至少 1 Mbps，自动模式会在 3 分钟后复测。复测时当前节点仍明显落后，就切到当轮满足这两个条件的节点。手动测速也能触发这次自动复测。连续两次探测不到当前节点时沿用故障切换。
 
-首页和节点测速页显示距下次自动测速的时间。测速页的「自动测速」显示当前连接最近一轮的延迟与带宽样本。使用在线订阅时，发现节点无法连通会复测；确认新的失效节点后会合并发起订阅更新，正在使用的连接继续运行，下次连接载入新配置。持续失效的同一节点只触发一次，恢复后再次失效可重新触发。多批故障更新至少间隔 30 分钟。自动更新结果记录在本机日志目录的 `subscription-updates-YYYY-MM.log`。
+首页和节点测速页显示距下次自动测速的时间。测速页的「自动测速」显示当前连接最近一轮的延迟与带宽样本。使用在线订阅时，节点探测连续失败会合并发起订阅更新。当前选区仍有可用节点时，新订阅先保存，下次连接载入。自动模式确认所选范围内没有可用节点时，会尝试在当前连接中载入已保存的新订阅，立即重新测试，只选可达的区内节点。没有待载入的订阅时，会按故障更新间隔尝试重新下载。个别节点持续失效只触发一次更新，恢复后再次失效可重新触发。故障下载至少间隔 30 分钟，更新和恢复结果均记录在本机日志目录的 `subscription-updates-YYYY-MM.log`。
 
 ### Android ARM64
 
-在 Android 9 或更新版本的 ARM64 手机安装 `Android/PersonalTunnel.apk`。点「连接 VPN」，接受 Android 的 VPN 权限提示。通知里可以断开。Android 当前的分流规则是局域网地址直连，其余走选中的代理。
+在 Android 9 或更新版本的 ARM64 手机安装 `Android/PersonalTunnel.apk`。首页展示 VPN 状态、当前实际节点、实时上下行和流量走势。导入订阅后，可在节点页测试延迟，并用「全部」「只看日本」「只看美国」、名称搜索和延迟排序筛选结果。地区筛选只影响节点列表。VPN 开关两种状态都从手机直连网络探测各候选节点，列表区分排队、正在测和已完成。
+
+Android 自动选择按延迟选点。当前订阅有上一轮实测可用的节点时先用它，再直连复测；首次使用的订阅先测出可用节点再开始代理。当前节点比最快节点慢 50 ms 以内时继续使用。
+
+配置页支持直接导入和更新 HTTPS 订阅，也可导入本地 ClashMeta YAML。服务商提供额度时，会分别显示剩余流量、流量重置和套餐到期。分流策略可选 ikerRule、局域网直连规则、全局代理和直连。连接中可切换策略。选择直连策略时，应用流量仍交给 Android VPN 中的 Mihomo 处理，随后从本机直连目标。
+
+ikerRule 与 Windows 共用 [公开配置](https://github.com/wyixiang/ikerRule/blob/main/rules/ikerRule.yaml)，可在配置页查看原文、导入本地规则或直接从 GitHub 收取。VPN 下次连接时读入新规则。工具页提供连接诊断、按应用分流、近期路由、外部资源、本机日志、Cloudflare 测速、STUN 检查、离线 GeoIP、Google API 检查、Switch 媒体导入和多机日志归并。设置可调整 MTU、IPv6、DoH、Hosts、局域网路由、通知与应用外观。
 
 ## 配置与验证
 
-订阅地址在本机由 Windows DPAPI 或 Android Keystore 加密保存，后续可直接更新。登录表单由悠兔官网提供，私用隧道接收官网交出的订阅链接。节点 YAML 保存在应用数据目录。测速目标为 `www.gstatic.com`。
+订阅地址在本机由 Windows DPAPI 或 Android Keystore 加密保存，后续可直接更新。节点 YAML 保存在应用数据目录。默认延迟测速目标为 `www.gstatic.com`。
 
-Windows 工程已通过编译，Android APK 已编译并签名。Windows 官方登录窗口的自动导入、关闭取消和一键导入回调已在真实 WebView2 上用合成页面验证。
+Windows 工程已通过编译，Android APK 已编译并签名。
 
 ## 源码构建
 
@@ -90,10 +126,10 @@ dotnet publish .\windows\PersonalTunnel.csproj -c Release -r win-x64 --self-cont
 dotnet publish .\windows\cli\PersonalTunnel.Cli.csproj -c Release -r win-x64 --self-contained true -o .\out\windows
 ```
 
-Android 使用 JDK 17 或更新版本、Android SDK Platform 34、Build Tools 34.0.0、D8 8.4.22，以及下面链接的 JNA 5.18.1 AAR 和 Mihomo ARM64。日常自用可用脚本生成的本地调试签名。后续更新需要保留同一个密钥。
+Android 使用 JDK 17 或更新版本、Android SDK Platform 34、Build Tools 34.0.0、D8 8.4.22、JNA 5.18.1 AAR、Mihomo ARM64 和 MetaCubeX 的两份 Geo 数据。日常自用可用脚本生成的本地调试签名。后续更新需要保留同一个密钥。
 
 ```powershell
-.\android\build.ps1 -JnaAar .\jna-5.18.1.aar -MihomoArm64 .\mihomo-android-arm64-v8-v1.19.34.gz
+.\android\build.ps1 -JnaAar .\jna-5.18.1.aar -MihomoArm64 .\mihomo-android-arm64-v8-v1.19.34.gz -GeoIp .\GeoIP.dat -GeoSite .\GeoSite.dat
 ```
 
 ## 上游项目
