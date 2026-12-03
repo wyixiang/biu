@@ -39,6 +39,7 @@ import java.io.InputStream;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -62,6 +63,7 @@ public final class MainActivity extends Activity {
     final ScrollView[] pages = new ScrollView[4];
     final Button[] navigation = new Button[4];
     final Button[] quickModes = new Button[4];
+    final EnumMap<NodeRegion, Button> nodeFilters = new EnumMap<>(NodeRegion.class);
     TextView title, connection, active, connectionNote, download, upload, remaining, policy;
     TextView nodeHeading, profileName, profileDetails, profileQuota, dates, profileNotice, ruleNotice, logNotice;
     LinearLayout nodeRows, eventRows;
@@ -70,6 +72,7 @@ public final class MainActivity extends Activity {
     EditText search;
     int page, savedCount;
     boolean busy, orderByDelay;
+    NodeRegion nodeRegion = NodeRegion.ALL;
     long startingUntil;
     String filter = "", profileMessage = "", ruleMessage = "", logMessage = "";
     ProfileQuota.Snapshot quota;
@@ -92,6 +95,7 @@ public final class MainActivity extends Activity {
             WHITE = 0xff1a2e31; SOFT = 0xff284642; GREEN = 0xff9bdfbd; PRIMARY_INK = 0xff142b25;
         }
         super.onCreate(saved);
+        nodeRegion = NodeRegion.fromPreference(getPreferences(MODE_PRIVATE).getString("nodeListRegion", ""));
         AppDiagnostics.init(this);
         if (AppSettings.keepScreenOn(this)) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= 33) setRecentsScreenshotEnabled(!AppSettings.coverRecents(this));
@@ -212,6 +216,17 @@ public final class MainActivity extends Activity {
         });
         side(buttons, measure, sortNodes);
         put(controls, buttons, 9);
+        var regions = row();
+        for (NodeRegion region : NodeRegion.values()) {
+            Button button = action(region.label, false, () -> filterNodeRegion(region));
+            button.setPadding(dp(4), dp(5), dp(4), dp(5));
+            var slot = new LinearLayout.LayoutParams(0, -2, 1);
+            if (region != NodeRegion.US) slot.rightMargin = dp(5);
+            regions.addView(button, slot);
+            nodeFilters.put(region, button);
+        }
+        updateNodeFilters();
+        put(controls, regions, 8);
         search = input("搜索节点名称", InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         search.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
@@ -500,6 +515,23 @@ public final class MainActivity extends Activity {
         render();
     }
 
+    void filterNodeRegion(NodeRegion region) {
+        if (nodeRegion == region) return;
+        nodeRegion = region;
+        getPreferences(MODE_PRIVATE).edit().putString("nodeListRegion", region.name()).apply();
+        updateNodeFilters();
+        shownNodes = null;
+        render();
+    }
+
+    void updateNodeFilters() {
+        for (var entry : nodeFilters.entrySet()) {
+            boolean selected = entry.getKey() == nodeRegion;
+            entry.getValue().setSelected(selected);
+            style(entry.getValue(), selected ? GREEN : SOFT, selected ? PRIMARY_INK : GREEN);
+        }
+    }
+
     void renderNodes(TunnelService.Status state, NodeLatencyCheck.Report progress) {
         if (nodeRows == null) return;
         if (shownProbe == progress && shownNodes != null && shownNodes.connected == state.connected &&
@@ -514,11 +546,13 @@ public final class MainActivity extends Activity {
         nodeRows.removeAllViews();
         var filtered = new ArrayList<String>();
         for (String name : names) {
-            if (nodeLabel(name).toLowerCase(Locale.ROOT).contains(filter)) filtered.add(name);
+            if (nodeRegion.matches(name) && nodeLabel(name).toLowerCase(Locale.ROOT).contains(filter)) filtered.add(name);
         }
         if (orderByDelay) filtered.sort((a, b) -> Integer.compare(latencyOrder(latencies, a), latencyOrder(latencies, b)));
         if (filtered.isEmpty()) {
-            nodeRows.addView(text(names.isEmpty() ? "暂无节点结果" : "没有匹配的节点", 14, MUTED, false));
+            String empty = names.isEmpty() ? "暂无节点结果" : nodeRegion == NodeRegion.ALL ? "没有匹配的节点"
+                : nodeRegion == NodeRegion.JAPAN ? "没有匹配的日本节点" : "没有匹配的美国节点";
+            nodeRows.addView(text(empty, 14, MUTED, false));
             return;
         }
         for (String name : filtered) {
