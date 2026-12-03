@@ -28,7 +28,7 @@ public partial class TaskbarBar : Window
         try { if (File.Exists(OffsetPath)) int.TryParse(File.ReadAllText(OffsetPath), out offset); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
         var menu = new ContextMenu();
-        AddItem(menu, "打开私用隧道", showMain);
+        AddItem(menu, "打开 biu", showMain);
         menu.Items.Add(new Separator());
         AddItem(menu, "向左移动", () => MoveTo(offset - 32));
         AddItem(menu, "向右移动", () => MoveTo(offset + 32));
@@ -113,13 +113,13 @@ public partial class TaskbarBar : Window
         var sample = state.NodeQuality.FirstOrDefault(x => x.Name == state.ActiveNode);
         string latency = sample?.LatencyMs is int ms ? $"{ms} ms" : "— ms";
         string speed = sample?.DownloadMbps is double mbps ? $"{mbps:0.##} Mbps" : "— Mbps";
-        Quality.Text = !state.Connected ? "私用隧道" : state.RoutingMode == "direct" ? "直接访问网络" : $"{latency}   ·   {speed}";
+        Quality.Text = !state.Connected ? "biu" : state.RoutingMode == "direct" ? "直接访问网络" : $"{latency}   ·   {speed}";
         Indicator.Fill = SystemParameters.HighContrast ? SystemColors.HighlightBrush : Ink(state.Connected ? "#118C79" : "#858F9E");
         string measured = state.LastNodeCheck?.ToLocalTime().ToString("HH:mm") ?? "等待测速";
         Surface.ToolTip = state.Connected && state.RoutingMode == "direct" ? "直连策略。右侧显示实时下载与上传。"
             : state.Connected
             ? $"{Node.Text}\n节点测速（{measured}）  {latency}  /  {speed}\n右侧箭头显示隧道实时下载与上传。单击打开主窗口。"
-            : "私用隧道已断开。单击打开主窗口。";
+            : "biu 已断开。单击打开主窗口。";
         UpdateTraffic();
     }
 

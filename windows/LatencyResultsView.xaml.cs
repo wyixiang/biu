@@ -179,27 +179,8 @@ public partial class LatencyResultsView : UserControl
         public Visibility CurrentBadge => Active || Entry.ActiveAtStart ? Visibility.Visible : Visibility.Collapsed;
         public string BadgeText => Active ? "当前" : "开测时";
         public string Time => Entry.TestedAt?.ToLocalTime().ToString("HH:mm:ss") ?? "—";
-        public string Bandwidth => Entry.DownloadMbps is { } speed ? $"{speed:0.##} Mbps" : Entry.SpeedStatus switch
-        {
-            "testing" => Cancelled ? "未完成" : "下载中",
-            "queued" => Cancelled ? "未完成" : "等待",
-            "pending-ranking" => Cancelled ? "未完成" : "待排名",
-            "timeout" => "超时",
-            "failed" => "失败",
-            "skipped" => "跳过",
-            "not-ranked" => "未入前30%",
-            _ => "未测"
-        };
-        public string Result => Entry.Status switch
-        {
-            "ok" => $"{Entry.LatencyMs} ms",
-            "timeout" => "超时",
-            "failed" => "连接失败",
-            "cancelled" => "已停止",
-            _ when Cancelled => "未完成",
-            "testing" => "测试中",
-            _ => "等待"
-        };
+        public string Bandwidth => TunnelMetrics.NodeBandwidth(Entry.DownloadMbps, Entry.SpeedStatus, Cancelled);
+        public string Result => TunnelMetrics.NodeDelay(Entry, Cancelled);
         public Brush ResultBrush => Entry.Status switch
         {
             "ok" => Brushes.DarkSlateBlue,

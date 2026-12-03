@@ -91,7 +91,7 @@ internal static class CommandProtocol
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(65));
         await Write(pipe, request, timeout.Token);
         var result = await Read<CommandResult>(pipe, timeout.Token)
-            ?? throw new IOException("PersonalTunnel 未返回结果。");
+            ?? throw new IOException("biu 未返回结果。");
         await pipe.WriteAsync(new byte[1].AsMemory(), timeout.Token);
         return result;
     }

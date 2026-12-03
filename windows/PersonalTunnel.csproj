@@ -4,15 +4,17 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
     <ApplicationIcon>Assets/PersonalTunnel.ico</ApplicationIcon>
+    <Product>biu</Product>
+    <AssemblyTitle>biu</AssemblyTitle>
     <Nullable>enable</Nullable>
     <Version>0.3.0</Version>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
     <Resource Include="Assets/PersonalTunnel.ico" />
+    <Resource Include="Assets/biu-mark.png" />
     <Content Include="Assets/Rules/loyalsoldier.zip;Assets/Rules/LICENSE.txt;Assets/Rules/SOURCE.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="../rules/ikerRule.yaml" Link="rules/ikerRule.yaml" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Compile Remove="cli/**/*.cs" />
-    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3800.47" />
   </ItemGroup>
 </Project>

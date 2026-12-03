@@ -47,7 +47,7 @@ public partial class App : Application
         }
         catch (Exception)
         {
-            if (!background) MessageBox.Show("无法启动 PersonalTunnel 控制接口。", "私用隧道");
+            if (!background) MessageBox.Show("无法启动 biu 控制接口。", "biu");
             Shutdown(1);
         }
     }
@@ -101,38 +101,26 @@ public partial class App : Application
 
     async Task<CommandResult> Execute(CommandRequest request)
     {
-        if (exiting) return controller!.Result(false, "PersonalTunnel 正在退出。");
+        if (exiting) return controller!.Result(false, "biu 正在退出。");
         switch (request.Command)
         {
             case "show":
                 ShowWindow();
                 return controller!.Result(true, "已打开窗口。");
             case "show-latency":
-                if (dashboard?.IsLoggingIn == true) return controller!.Result(false, "请先完成或关闭悠兔官网登录。");
                 ShowWindow();
                 dashboard!.OpenLatencyPage();
                 return controller!.Result(true, "已打开节点测速结果。");
             case "show-rules":
-                if (dashboard?.IsLoggingIn == true) return controller!.Result(false, "请先完成或关闭悠兔官网登录。");
                 ShowWindow();
                 dashboard!.OpenRulesPage();
                 return controller!.Result(true, "已打开路由规则。");
-            case "login" when request.Argument == "youtu":
-                var state = controller!.State;
-                if (state.Busy)
-                    return controller.Result(false, "请等待当前操作完成后再登录悠兔。");
-                ShowWindow();
-                return ((MainWindow)MainWindow!).QueueYoutuLogin()
-                    ? controller.Result(true, "已请求打开悠兔官网登录页。")
-                    : controller.Result(false, "悠兔官网登录页已打开。");
             case "shutdown":
                 var result = await controller!.Execute(new("disconnect"));
                 if (!result.Ok) return result;
                 exiting = true;
-                return result with { Message = "已断开，正在退出 PersonalTunnel。" };
+                return result with { Message = "已断开，正在退出 biu。" };
             default:
-                if (MainWindow is MainWindow { IsLoggingIn: true } && request.Command is not ("status" or "nodes"))
-                    return controller!.Result(false, "请先完成或关闭悠兔官网登录。");
                 return await controller!.Execute(request);
         }
     }

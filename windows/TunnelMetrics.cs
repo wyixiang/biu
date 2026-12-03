@@ -20,4 +20,28 @@ internal static class TunnelMetrics
         state.ActiveNode is { } node && node != CoreSession.Automatic ? node :
         state.SelectedNode == CoreSession.Automatic && state.AutoRegion != "any"
             ? $"无可用{NodeOptimizer.RegionName(state.AutoRegion)}节点" : "正在选择节点";
+
+    public static string NodeBandwidth(double? download, string? status, bool cancelled = false) =>
+        download is { } speed ? $"{speed:0.##} Mbps" : status switch
+        {
+            "testing" => cancelled ? "未完成" : "下载中",
+            "queued" => cancelled ? "未完成" : "等待",
+            "pending-ranking" => cancelled ? "未完成" : "待排名",
+            "timeout" => "超时",
+            "failed" => "失败",
+            "skipped" => "跳过",
+            "not-ranked" => "未入前30%",
+            _ => "未测"
+        };
+
+    public static string NodeDelay(LatencyRow entry, bool cancelled = false) => entry.Status switch
+    {
+        "ok" => $"{entry.LatencyMs} ms",
+        "timeout" => "超时",
+        "failed" => "连接失败",
+        "cancelled" => "已停止",
+        _ when cancelled => "未完成",
+        "testing" => "测试中",
+        _ => "等待"
+    };
 }

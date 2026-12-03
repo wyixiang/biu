@@ -14,7 +14,7 @@
         </DockPanel>
         <TextBlock x:Name="CurrentLatency" Margin="0,8,0,0" TextWrapping="Wrap" FontWeight="SemiBold"/>
         <TextBlock x:Name="TestScope" Style="{DynamicResource Caption}" TextWrapping="Wrap" Margin="0,3,0,0"/>
-        <TextBlock x:Name="LatencyCountdown" Margin="0,4,0,0" Foreground="#5647A2" Typography.NumeralAlignment="Tabular"/>
+        <TextBlock x:Name="LatencyCountdown" Margin="0,4,0,0" Foreground="{DynamicResource Accent}" Typography.NumeralAlignment="Tabular"/>
       </StackPanel>
     </Border>
     <StackPanel Grid.Row="1" Margin="1,0,1,8">
@@ -28,7 +28,7 @@
         <TextBlock x:Name="RoundSummary" FontWeight="SemiBold" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
       </DockPanel>
       <TextBlock x:Name="RoundDetails" Style="{DynamicResource Caption}" Margin="0,3,0,0" TextWrapping="Wrap"/>
-      <ProgressBar x:Name="RoundProgress" Height="4" Margin="0,6,0,0" Foreground="#7467DE" Background="#E8E6FA"
+      <ProgressBar x:Name="RoundProgress" Height="4" Margin="0,6,0,0" Foreground="#358B70" Background="#E5EEE8"
                    Visibility="Collapsed" AutomationProperties.Name="测速进度"/>
       <TextBlock x:Name="Notice" Style="{DynamicResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap" Visibility="Collapsed"/>
       <TextBlock x:Name="SubscriptionEvent" Style="{DynamicResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap" Visibility="Collapsed"/>
@@ -59,9 +59,9 @@
               <Grid>
                 <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="66"/><ColumnDefinition Width="97"/><ColumnDefinition Width="72"/></Grid.ColumnDefinitions>
                 <DockPanel Margin="0,0,6,0">
-                  <Border DockPanel.Dock="Right" Padding="5,1" CornerRadius="4" Background="#EAE6FF"
+                  <Border DockPanel.Dock="Right" Padding="5,1" CornerRadius="4" Background="#DCEFE2"
                           Visibility="{Binding CurrentBadge}" VerticalAlignment="Center" Margin="5,0,0,0">
-                    <TextBlock Text="{Binding BadgeText}" FontSize="11" Foreground="#5045AA"/>
+                    <TextBlock Text="{Binding BadgeText}" FontSize="11" Foreground="#184A3F"/>
                   </Border>
                   <TextBlock x:Name="RowNode" Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}"/>
                 </DockPanel>

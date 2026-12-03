@@ -1,13 +1,13 @@
 <Window x:Class="PersonalTunnel.TaskbarBar"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="私用隧道 · 任务栏" Icon="/Assets/PersonalTunnel.ico" WindowStyle="None" ResizeMode="NoResize"
+        Title="biu · 任务栏" Icon="/Assets/PersonalTunnel.ico" WindowStyle="None" ResizeMode="NoResize"
         Width="252" Height="40" Background="Transparent" AllowsTransparency="True"
         WindowStartupLocation="Manual" ShowActivated="False" ShowInTaskbar="False"
         Topmost="True" SnapsToDevicePixels="True" UseLayoutRounding="True"
         FontFamily="Segoe UI, Microsoft YaHei UI">
   <Button Cursor="Hand" Padding="0" BorderThickness="0" Background="Transparent" Focusable="False"
-          AutomationProperties.Name="打开私用隧道" Click="OpenMain">
+          AutomationProperties.Name="打开 biu" Click="OpenMain">
     <Button.Template>
       <ControlTemplate TargetType="Button"><ContentPresenter/></ControlTemplate>
     </Button.Template>

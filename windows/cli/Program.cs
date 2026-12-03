@@ -9,7 +9,6 @@ const string usage = """
     PersonalTunnel.Cli <命令>
 
       status                         查看配置与连接状态
-      login youtu                    打开悠兔官网登录页
       import --yaml <路径>           导入本地 ClashMeta YAML
       import --url-stdin             从标准输入读取一行 HTTPS 订阅 URL
       update                         更新已保存的 HTTPS 订阅
@@ -90,7 +89,6 @@ try
         ["subscription-period", var billing, "month"] when billing is "year" or "month" =>
             new("subscription-period", billing + "/month"),
         ["import", "--yaml", var path] => new("import-yaml", Path.GetFullPath(path)),
-        ["login", "youtu"] => new("login", "youtu"),
         ["latency", var action] when action is "start" or "status" or "cancel" => new("latency-" + action),
         ["show", "latency"] => new("show-latency"),
         ["show", "rules"] => new("show-rules"),
@@ -132,7 +130,7 @@ try
             WorkingDirectory = AppContext.BaseDirectory
         });
         if (!await Connect(pipe, 6000))
-            return Print(new(false, "无法连接 PersonalTunnel。请检查是否有旧版或以不同权限启动的客户端。"), 3);
+            return Print(new(false, "无法连接 biu。请检查是否有旧版或以不同权限启动的客户端。"), 3);
     }
     var result = await CommandProtocol.Exchange(pipe, request);
     if (result.Ok && publishToken is not null && request.Argument is { } validatedContent)
@@ -141,11 +139,11 @@ try
 }
 catch (OperationCanceledException)
 {
-    return Print(new(false, "等待 PersonalTunnel 返回结果超时。请用 status 检查操作结果。"), 3);
+    return Print(new(false, "等待 biu 返回结果超时。请用 status 检查操作结果。"), 3);
 }
 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or JsonException)
 {
-    return Print(new(false, "无法访问 PersonalTunnel。请确认 CLI 与客户端位于同一目录，并使用相同的管理员权限。"), 3);
+    return Print(new(false, "无法访问 biu。请确认 CLI 与客户端位于同一目录，并使用相同的管理员权限。"), 3);
 }
 catch (ArgumentException)
 {
