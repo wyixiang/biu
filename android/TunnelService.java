@@ -7,123 +7,484 @@ import android.app.PendingIntent;
 import android.content.Intent;
 import android.net.VpnService;
 import android.os.ParcelFileDescriptor;
+import android.os.SystemClock;
 import java.io.IOException;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import org.json.JSONObject;
 
 public final class TunnelService extends VpnService {
     static final String START = "start", STOP = "stop", SWITCH = "switch", DELAY = "delay";
-    static final String CHANNEL = "tunnel";
+    static final String MEASURE_ALL = "measure-all", ROUTING = "routing", CLEAR_EVENTS = "clear-events";
+    private static final String CHANNEL = "tunnel";
+    private static final long AUTO_INTERVAL = TimeUnit.MINUTES.toMillis(10);
+    private static final int MAX_EVENTS = 100;
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm:ss");
     static volatile Status status = new Status("已断开", false, false, Collections.emptyList(), "");
-    final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
-    volatile boolean stopping;
-    Core core;
-    ParcelFileDescriptor tun;
+    private static volatile TunnelService activeService;
+
+    static NodeLatencyCheck.Report probeProgress() {
+        var service = activeService;
+        return service == null ? null : service.checking;
+    }
+
+    private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
+    private final ExecutorService tests = Executors.newFixedThreadPool(NodeLatencyCheck.PARALLEL);
+    private final ExecutorService measurements = Executors.newSingleThreadExecutor();
+    private final ExecutorService telemetry = Executors.newFixedThreadPool(2);
+    private final ArrayDeque<String> events = new ArrayDeque<>();
+    private final Map<String, Integer> delays = new LinkedHashMap<>();
+    private volatile boolean stopping;
+    private boolean starting;
+    private volatile Core core;
+    private ParcelFileDescriptor tun;
+    private volatile String routingMode = AndroidRules.LOCAL;
+    private List<String> nodes = Collections.emptyList();
+    private String message = "已断开", selected = "", actual = "", automaticMember = "";
+    private boolean connecting, measuring;
+    private volatile long upload = -1, download = -1;
+    private long connectedAt;
+    private String lastNotification = "";
+    private PendingIntent openApp, stopAction;
+    private long nextAutoCheck;
+    private volatile int measurement;
+    private volatile NodeLatencyCheck.Report checking;
 
     static final class Status {
-        final String message, selection;
-        final boolean connecting, connected;
-        final List<String> nodes;
+        final String message, selection, activeNode, routingMode;
+        final boolean connecting, connected, measuring;
+        final long uploadBytesPerSecond, downloadBytesPerSecond;
+        final List<String> nodes, events;
+        final Map<String, Integer> latencies;
+
         Status(String message, boolean connecting, boolean connected, List<String> nodes, String selection) {
-            this.message = message; this.connecting = connecting; this.connected = connected;
-            this.nodes = nodes; this.selection = selection;
+            this(message, connecting, connected, nodes, selection, "", AndroidRules.LOCAL, -1, -1,
+                Collections.emptyMap(), false, Collections.emptyList());
+        }
+
+        Status(String message, boolean connecting, boolean connected, List<String> nodes, String selection,
+               String activeNode, String routingMode, long uploadBytesPerSecond, long downloadBytesPerSecond,
+               Map<String, Integer> latencies, boolean measuring, List<String> events) {
+            this.message = message;
+            this.connecting = connecting;
+            this.connected = connected;
+            this.nodes = nodes;
+            this.selection = selection;
+            this.activeNode = activeNode;
+            this.routingMode = routingMode;
+            this.uploadBytesPerSecond = uploadBytesPerSecond;
+            this.downloadBytesPerSecond = downloadBytesPerSecond;
+            this.latencies = latencies;
+            this.measuring = measuring;
+            this.events = events;
         }
     }
 
     @Override public void onCreate() {
         super.onCreate();
+        activeService = this;
+        routingMode = AndroidRules.mode(this);
+        events.addAll(status.events);
+        openApp = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+        stopAction = PendingIntent.getService(this, 1, new Intent(this, TunnelService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
         var channel = new NotificationChannel(CHANNEL, "VPN 连接", NotificationManager.IMPORTANCE_LOW);
         getSystemService(NotificationManager.class).createNotificationChannel(channel);
-        worker.scheduleWithFixedDelay(() -> {
-            if (core != null && !core.alive()) finish("Mihomo 内核已退出。");
-        }, 1, 1, TimeUnit.SECONDS);
+        worker.scheduleWithFixedDelay(this::poll, 1, 1, TimeUnit.SECONDS);
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int id) {
-        if (intent == null) { stopSelf(); return START_NOT_STICKY; }
+        if (intent == null) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         String action = intent.getAction();
-        if (START.equals(action)) {
-            var open = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
-            var stop = PendingIntent.getService(this, 1, new Intent(this, TunnelService.class).setAction(STOP), PendingIntent.FLAG_IMMUTABLE);
-            var notification = new Notification.Builder(this, CHANNEL).setContentTitle("私用隧道")
-                .setContentIntent(open).setSmallIcon(android.R.drawable.ic_lock_lock).setOngoing(true)
-                .addAction(new Notification.Action.Builder(null, "断开", stop).build()).build();
-            startForeground(1, notification);
-            status = new Status("正在连接…", true, false, Collections.emptyList(), "");
-            worker.execute(this::connect);
+        if (START.equals(action) && !starting) {
+            starting = true;
+            startForeground(1, notification("正在连接", 0));
+            run(this::connect);
         } else if (STOP.equals(action)) {
             stopping = true;
-            worker.execute(() -> finish("已断开"));
+            run(() -> finish("已断开"));
         } else if (SWITCH.equals(action)) {
-            worker.execute(() -> select(intent.getStringExtra("node")));
+            run(() -> select(intent.getStringExtra("node")));
+        } else if (ROUTING.equals(action)) {
+            run(() -> setMode(intent.getStringExtra("mode")));
         } else if (DELAY.equals(action)) {
-            worker.execute(this::measure);
+            run(this::measureCurrent);
+        } else if (MEASURE_ALL.equals(action)) {
+            run(() -> startMeasurements(new ArrayList<>(nodes), false));
+        } else if (CLEAR_EVENTS.equals(action)) {
+            run(() -> {
+                synchronized (events) { events.clear(); }
+                publish();
+                if (!connecting && core == null) stopSelf();
+            });
         }
         return START_NOT_STICKY;
     }
 
-    void connect() {
+    private void run(Runnable action) {
+        try { worker.execute(action); }
+        catch (RejectedExecutionException ignored) { }
+    }
+
+    private void connect() {
         if (core != null || stopping) return;
+        connecting = true;
+        message = "正在连接…";
+        recordAction(message);
+        publish();
         try {
-            tun = new Builder().setSession("私用隧道").setMtu(1500)
-                .addAddress("172.19.0.1", 30).addAddress("fdfe:dcba:9876::1", 126)
-                .addRoute("0.0.0.0", 0).addRoute("::", 0)
-                .addDnsServer("172.19.0.2").addDisallowedApplication(getPackageName()).establish();
+            Profile.activatePending(this);
+            var profile = Profile.file(this);
+            routingMode = AndroidRules.mode(this);
+            String choice = getSharedPreferences("selection", MODE_PRIVATE).getString("node", Core.AUTOMATIC);
+            boolean direct = AndroidRules.DIRECT.equals(routingMode);
+            String previous = Core.AUTOMATIC.equals(choice) && !direct ? NodeLatencyCheck.previous(this, profile) : "";
+            if (Core.AUTOMATIC.equals(choice) && !direct)
+                automaticMember = previous.isEmpty() ? measureInitial(profile) : previous;
+            if (stopping) {
+                finish("已断开");
+                return;
+            }
+            var network = VpnSettings.network(this);
+            var builder = new Builder().setSession(MainActivity.NAME);
+            VpnSettings.configure(builder, network);
+            try { AppRouting.apply(this, builder); }
+            catch (IOException routingError) {
+                finish(routingError.getMessage());
+                return;
+            }
+            tun = builder.establish();
             if (tun == null) throw new IOException("VPN permission unavailable");
-            core = new Core(this, Profile.file(this), tun);
-            var nodes = core.nodes();
-            String selected = getPreferencesSelection();
-            if (!nodes.contains(selected)) selected = nodes.get(0);
-            core.select(selected);
-            if (stopping) { finish("已断开"); return; }
-            status = new Status("已连接 · Android VPN", false, true, nodes, selected);
-        } catch (Exception | LinkageError e) { finish("连接失败。请检查内核、订阅及 Android VPN 权限。"); }
+            core = new Core(this, profile, tun, network);
+            nodes = Collections.unmodifiableList(new ArrayList<>(core.nodes()));
+            selected = nodes.contains(choice) ? choice : Core.AUTOMATIC;
+            if (Core.AUTOMATIC.equals(selected)) {
+                if (!direct && (automaticMember.isEmpty() || !nodes.contains(automaticMember))) {
+                    automaticMember = measureInitial(profile);
+                    previous = "";
+                }
+                if (!automaticMember.isEmpty()) core.select(automaticMember);
+            } else core.select(selected);
+            if (stopping) {
+                finish("已断开");
+                return;
+            }
+            core.setRoutingMode(routingMode);
+            connecting = false;
+            nextAutoCheck = previous.isEmpty() ? SystemClock.elapsedRealtime() + AUTO_INTERVAL : SystemClock.elapsedRealtime();
+            connectedAt = System.currentTimeMillis();
+            updateMember();
+            message = "已连接 · Android VPN";
+            recordAction(message);
+            publish();
+            startTelemetry(core);
+        } catch (Exception | LinkageError e) {
+            finish(stopping ? "已断开" : "连接失败 · " + MainActivity.safeOperationDetail(e));
+        }
     }
 
-    String getPreferencesSelection() {
-        return getSharedPreferences("selection", MODE_PRIVATE).getString("node", Core.AUTOMATIC);
-    }
-
-    void select(String node) {
-        if (core == null || node == null || stopping || !status.nodes.contains(node)) return;
+    private String measureInitial(java.io.File profile) throws Exception {
+        checking = NodeLatencyCheck.Report.loading();
+        message = "正在直连测试节点，选出可用节点后启动代理。";
+        publish();
         try {
-            core.select(node);
-            getSharedPreferences("selection", MODE_PRIVATE).edit().putString("node", node).apply();
-            status = new Status("已切换节点", false, true, status.nodes, node);
-        } catch (Exception e) { status = new Status("切换失败", false, true, status.nodes, status.selection); }
+            var report = NodeLatencyCheck.measure(this, profile, null, tests, () -> !stopping, current -> checking = current);
+            if (stopping) throw new InterruptedException();
+            delays.clear();
+            delays.putAll(report.latencies);
+            String node = NodeLatencyCheck.preferred(report.latencies, "");
+            if (node.isEmpty()) throw new IOException("没有测到可用节点。");
+            NodeLatencyCheck.remember(this, profile, node);
+            return node;
+        } finally {
+            checking = null;
+        }
     }
 
-    void measure() {
+    private void poll() {
         if (core == null || stopping) return;
-        String result;
-        try { result = "当前节点延迟 · " + core.delay() + " ms"; }
-        catch (Exception e) { result = "测速失败或超时。"; }
-        status = new Status(result, false, true, status.nodes, status.selection);
+        if (!core.alive()) {
+            finish("Mihomo 内核已退出。");
+            return;
+        }
+        if (!measuring && Core.AUTOMATIC.equals(selected) && !AndroidRules.DIRECT.equals(routingMode) &&
+            SystemClock.elapsedRealtime() >= nextAutoCheck) startMeasurements(nodes, false);
+        publish();
     }
 
-    void finish(String message) {
-        if (core != null) { core.close(); core = null; }
+    private void updateMember() {
+        actual = core == null || AndroidRules.DIRECT.equals(routingMode) ? "" :
+            Core.AUTOMATIC.equals(selected) ? automaticMember : selected;
+    }
+
+    private void select(String node) {
+        if (core == null || node == null || stopping || !nodes.contains(node)) return;
+        if (node.equals(selected)) return;
+        try {
+            if (Core.AUTOMATIC.equals(node)) automaticMember = actual;
+            else core.select(node);
+            getSharedPreferences("selection", MODE_PRIVATE).edit().putString("node", node).apply();
+            selected = node;
+            updateMember();
+            message = "已切换节点";
+            if (Core.AUTOMATIC.equals(selected) && !AndroidRules.DIRECT.equals(routingMode)) {
+                startMeasurements(nodes, false);
+                return;
+            }
+        } catch (Exception e) { message = "切换节点失败"; }
+        recordAction(message);
+        publish();
+    }
+
+    private void setMode(String mode) {
+        if (!AndroidRules.known(mode) || stopping || mode.equals(routingMode)) return;
+        if (core == null) {
+            AndroidRules.setMode(this, mode);
+            routingMode = mode;
+            publish();
+            if (!connecting) stopSelf();
+            return;
+        }
+        try {
+            if (AndroidRules.DIRECT.equals(routingMode) && !AndroidRules.DIRECT.equals(mode) &&
+                Core.AUTOMATIC.equals(selected) && automaticMember.isEmpty()) {
+                String candidate = measureInitial(Profile.file(this));
+                core.select(candidate);
+                automaticMember = candidate;
+            }
+            core.setRoutingMode(mode);
+            AndroidRules.setMode(this, mode);
+            routingMode = mode;
+            if (Core.AUTOMATIC.equals(selected)) nextAutoCheck = SystemClock.elapsedRealtime() + AUTO_INTERVAL;
+            updateMember();
+            message = "已切换路由策略";
+        } catch (Exception | LinkageError e) {
+            try { core.setRoutingMode(routingMode); }
+            catch (Exception rollbackFailed) {
+                finish("无法恢复路由策略，VPN 已断开。");
+                return;
+            }
+            message = "切换路由策略失败 · " + MainActivity.safeOperationDetail(e);
+        }
+        recordAction(message);
+        publish();
+    }
+
+    private void measureCurrent() {
+        if (actual.isEmpty()) updateMember();
+        if (actual.isEmpty()) {
+            message = "当前没有可测量的代理节点";
+            recordAction(message);
+            publish();
+            return;
+        }
+        startMeasurements(Collections.singletonList(actual), true);
+    }
+
+    private void startMeasurements(List<String> candidates, boolean single) {
+        Core session = core;
+        if (session == null || stopping || measuring) return;
+        var names = new ArrayList<String>();
+        for (String node : candidates) if (!Core.AUTOMATIC.equals(node)) names.add(node);
+        if (names.isEmpty()) return;
+        int version = ++measurement;
+        measuring = true;
+        checking = new NodeLatencyCheck.Report(names, Collections.emptyMap(), Collections.emptySet(), true, "正在直连测试节点…");
+        for (String name : names) delays.remove(name);
+        message = single ? "正在测试当前节点…" : "正在测试节点延迟…";
+        recordAction(message);
+        publish();
+        measurements.execute(() -> {
+            try {
+                var report = NodeLatencyCheck.measure(this, Profile.file(this), names, tests, () -> active(session, version),
+                    current -> { if (active(session, version)) checking = current; });
+                run(() -> completeMeasurements(session, version, report, single));
+            } catch (Exception | LinkageError error) {
+                if (error instanceof InterruptedException) Thread.currentThread().interrupt();
+                run(() -> finishMeasurements(session, version, "测速失败 · " + MainActivity.safeOperationDetail(error)));
+            }
+        });
+    }
+
+    private boolean active(Core session, int version) {
+        return core == session && version == measurement && !stopping;
+    }
+
+    private void completeMeasurements(Core session, int version, NodeLatencyCheck.Report report, boolean single) {
+        if (!active(session, version)) return;
+        delays.putAll(report.latencies);
+        if (!single) {
+            boolean automatic = Core.AUTOMATIC.equals(selected);
+            String node = NodeLatencyCheck.preferred(report.latencies, automatic ? automaticMember : "");
+            if (!node.isEmpty()) {
+                NodeLatencyCheck.remember(this, Profile.file(this), node);
+                if (automatic && !AndroidRules.DIRECT.equals(routingMode) && !node.equals(automaticMember)) {
+                    try {
+                        session.select(node);
+                        automaticMember = node;
+                        updateMember();
+                    } catch (Exception ignored) {
+                        AppDiagnostics.record("VPN", "暂时无法切换到新测得的节点。");
+                    }
+                }
+            }
+        }
+        int sample = single && !report.nodes.isEmpty() ? report.latencies.getOrDefault(report.nodes.get(0), -1) : -1;
+        finishMeasurements(session, version, single ? sample > 0 ? "当前节点延迟 · " + sample + " ms" : "测速失败或超时。"
+            : report.message);
+    }
+
+    private void finishMeasurements(Core session, int version, String result) {
+        if (!active(session, version)) return;
+        checking = null;
+        measuring = false;
+        nextAutoCheck = SystemClock.elapsedRealtime() + AUTO_INTERVAL;
+        message = result;
+        recordAction(result);
+        publish();
+    }
+
+    private void startTelemetry(Core session) {
+        telemetry.execute(() -> stream(session, "traffic", item -> {
+            if (core == session && !stopping) {
+                download = item.optLong("down", -1);
+                upload = item.optLong("up", -1);
+            }
+        }));
+        telemetry.execute(() -> stream(session, "logs?level=info", item -> {
+            if (core != session || stopping) return;
+            String event = AndroidLogExchange.captureLine(this, item.optString("payload", ""), routingMode);
+            if (event != null) record(event);
+        }));
+    }
+
+    private void stream(Core session, String path, Consumer<JSONObject> reader) {
+        while (core == session && !stopping) {
+            try { session.stream(path, () -> core == session && !stopping, reader); }
+            catch (Exception ignored) {
+                if ("traffic".equals(path) && core == session && !stopping) upload = download = -1;
+            }
+            try { Thread.sleep(500); }
+            catch (InterruptedException e) { return; }
+        }
+    }
+
+    private void record(String event) {
+        synchronized (events) {
+            events.addFirst(LocalTime.now().format(TIME) + "  " + event);
+            if (events.size() > MAX_EVENTS) events.removeLast();
+        }
+    }
+
+    private void recordAction(String event) {
+        record(event);
+        AppDiagnostics.record("VPN", event);
+    }
+
+    private void publish() {
+        if (activeService != this) return;
+        List<String> snapshot;
+        synchronized (events) { snapshot = Collections.unmodifiableList(new ArrayList<>(events)); }
+        boolean connected = core != null && !connecting;
+        boolean tileChanged = status.connected != connected || status.connecting != connecting;
+        status = new Status(message, connecting, connected, nodes, selected, actual, routingMode,
+            upload, download, Collections.unmodifiableMap(new LinkedHashMap<>(delays)), measuring, snapshot);
+        if (tileChanged) TunnelTile.refresh(this);
+        if (starting && !stopping && (connecting || core != null)) updateNotification();
+    }
+
+    private Notification notification(String text, long startedAt) {
+        int icon = getResources().getIdentifier("ic_ladder_tile", "drawable", getPackageName());
+        if (icon == 0) icon = android.R.drawable.ic_lock_lock;
+        var builder = new Notification.Builder(this, CHANNEL).setContentTitle(MainActivity.NAME)
+            .setContentIntent(openApp).setSmallIcon(icon).setContentText(text).setOngoing(true).setOnlyAlertOnce(true)
+            .setShowWhen(startedAt > 0).addAction(new Notification.Action.Builder(null, "断开", stopAction).build());
+        if (startedAt > 0) builder.setWhen(startedAt).setUsesChronometer(true);
+        return builder.build();
+    }
+
+    private void updateNotification() {
+        var options = VpnSettings.notifications(this);
+        String text = connecting ? "正在连接" : "已连接 · Android VPN";
+        if (!connecting && options.speed)
+            text = "↓ " + rate(download) + "   ↑ " + rate(upload);
+        long started = !connecting && options.timer ? connectedAt : 0;
+        String key = text + "/" + started;
+        if (key.equals(lastNotification)) return;
+        lastNotification = key;
+        try { getSystemService(NotificationManager.class).notify(1, notification(text, started)); }
+        catch (RuntimeException ignored) { }
+    }
+
+    private static String rate(long bytes) {
+        if (bytes < 0) return "—";
+        if (bytes < 1024) return bytes + " B/s";
+        if (bytes < 1024 * 1024) return String.format(Locale.ROOT, "%.1f KiB/s", bytes / 1024.0);
+        return String.format(Locale.ROOT, "%.1f MiB/s", bytes / (1024.0 * 1024));
+    }
+
+    private void closeConnection() {
+        stopping = true;
+        measurement++;
+        measuring = false;
+        checking = null;
+        Core session = core;
+        core = null;
+        if (session != null) session.close();
         if (tun != null) {
-            try { tun.close(); } catch (IOException ignored) { }
+            try { tun.close(); }
+            catch (IOException ignored) { }
             tun = null;
         }
-        status = new Status(message, false, false, Collections.emptyList(), "");
+        connecting = false;
+        connectedAt = 0;
+        nodes = Collections.emptyList();
+        selected = actual = automaticMember = "";
+        upload = download = -1;
+        delays.clear();
+    }
+
+    private void finish(String reason) {
+        closeConnection();
+        message = reason;
+        recordAction(reason);
+        publish();
         stopForeground(STOP_FOREGROUND_REMOVE);
         stopSelf();
     }
 
     @Override public void onRevoke() {
         stopping = true;
-        worker.execute(() -> finish("VPN 权限已撤销。"));
+        run(() -> finish("VPN 权限已撤销。"));
     }
 
     @Override public void onDestroy() {
         stopping = true;
-        if (!worker.isShutdown()) worker.execute(() -> finish(status.message));
+        run(() -> {
+            if (core != null) recordAction("VPN 服务已停止。");
+            closeConnection();
+            publish();
+        });
         worker.shutdown();
+        measurements.shutdownNow();
+        tests.shutdownNow();
+        telemetry.shutdownNow();
         super.onDestroy();
     }
+
 }

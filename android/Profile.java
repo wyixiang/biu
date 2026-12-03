@@ -12,6 +12,7 @@ import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.security.KeyStore;
+import java.util.ArrayList;
 import java.util.Arrays;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -26,6 +27,20 @@ final class Profile {
         return new File(context.getFilesDir(), "nodes.yaml");
     }
 
+    private static File pendingFile(Context context) {
+        return new File(context.getFilesDir(), "nodes-next.yaml");
+    }
+
+    static synchronized File latestFile(Context context) {
+        File pending = pendingFile(context);
+        return pending.exists() ? pending : file(context);
+    }
+
+    static synchronized void activatePending(Context context) throws IOException {
+        File pending = pendingFile(context);
+        if (pending.exists()) move(pending, file(context));
+    }
+
     static byte[] read(InputStream input) throws IOException {
         var output = new ByteArrayOutputStream();
         byte[] data = new byte[8192];
@@ -36,7 +51,19 @@ final class Profile {
         return output.toByteArray();
     }
 
-    static byte[] download(String text) throws Exception {
+    static byte[] download(String text) throws Exception { return fetch(text).data; }
+
+    static final class Download {
+        final byte[] data;
+        final String usageHeader;
+
+        Download(byte[] data, String usageHeader) {
+            this.data = data;
+            this.usageHeader = usageHeader;
+        }
+    }
+
+    static Download fetch(String text) throws Exception {
         URL url = new URL(text.trim());
         for (int hop = 0; hop < 5; hop++) {
             if (!"https".equals(url.getProtocol()) || url.getUserInfo() != null)
@@ -54,7 +81,13 @@ final class Profile {
                 }
                 if (status != 200) throw new IOException("下载失败：HTTP " + status);
                 if (connection.getContentLengthLong() > LIMIT) throw new IOException("订阅文件超过 4 MB。");
-                try (var input = connection.getInputStream()) { return read(input); }
+                var usage = new ArrayList<String>();
+                for (var header : connection.getHeaderFields().entrySet())
+                    if ("Subscription-Userinfo".equalsIgnoreCase(header.getKey()) && header.getValue() != null)
+                        usage.addAll(header.getValue());
+                try (var input = connection.getInputStream()) {
+                    return new Download(read(input), usage.isEmpty() ? null : String.join(";", usage));
+                }
             } finally { connection.disconnect(); }
         }
         throw new IOException("订阅跳转次数过多。");
@@ -66,9 +99,19 @@ final class Profile {
             Files.write(pending.toPath(), data);
             int count;
             try (Core validation = new Core(context, pending, null)) { count = validation.nodes().size() - 1; }
-            Files.move(pending.toPath(), file(context).toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            synchronized (Profile.class) {
+                var current = TunnelService.status;
+                if (current.connected || current.connecting || pendingFile(context).exists())
+                    move(pending, pendingFile(context));
+                else move(pending, file(context));
+            }
             return count;
         } finally { pending.delete(); }
+    }
+
+    private static void move(File source, File target) throws IOException {
+        Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING,
+            StandardCopyOption.ATOMIC_MOVE);
     }
 
     static SecretKey key() throws Exception {
