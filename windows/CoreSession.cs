@@ -327,14 +327,14 @@ internal sealed class CoreSession : IDisposable
             test.TryGetProperty("alive", out var alive) && alive.ValueKind == JsonValueKind.True ? ms : null;
     }
 
-    public static async Task CheckRules(string? overrideFile)
+    public static async Task CheckRules(string? overrideFile, byte[]? sharedRules = null)
     {
         if (!File.Exists(Core)) throw new TunnelException("请将官方 Mihomo 内核 mihomo.exe 放到程序目录。");
         var config = new Dictionary<string, object>
         {
             ["proxy-groups"] = new[] { new { name = Group, type = "select", proxies = new[] { "DIRECT" } } }
         };
-        RoutingRules.Apply(config, overrideFile);
+        RoutingRules.Apply(config, overrideFile, sharedRules: sharedRules);
         Directory.CreateDirectory(Home);
         RoutingRules.InstallGeoData();
         var path = Path.Combine(Home, "rules-check-" + Guid.NewGuid().ToString("N") + ".json");

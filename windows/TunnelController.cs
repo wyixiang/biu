@@ -1,5 +1,6 @@
 using System.IO;
 using System.Security.Principal;
+using System.Text.Json;
 
 namespace PersonalTunnel;
 
@@ -111,8 +112,13 @@ internal sealed class TunnelController : IDisposable
         "latency-start" => Task.FromResult(StartLatencyReport()),
         "latency-status" => Task.FromResult(Result(true, Report is null ? "还没有测速记录。" : "节点测速结果。") with { Report = Report }),
         "latency-cancel" => Task.FromResult(CancelLatencyReport()),
-        "list-rules" when request.Argument is "rules" or "overrides" => Task.FromResult(ListRules(request.Argument)),
+        "list-rules" when request.Argument is "rules" or "overrides" or "ikerConfig" =>
+            Task.FromResult(ListRules(request.Argument)),
         "check-rules" => Run("正在校验分流规则…", () => CheckRules(request.Argument), "无法校验分流规则。"),
+        "check-iker-config" or "check-iker-config-data" or "update-iker-config" or "update-iker-config-data" when request.Argument is { } input =>
+            Run("正在校验 ikerRule 配置…", () => ConfigureIkerRules(request.Command, input), "无法读取或保存 ikerRule 配置。"),
+        "logs-export" or "logs-merge" when request.Argument is { } parameters =>
+            Run("正在处理路由日志摘要…", () => ExchangeRouteLogs(request.Command, parameters), "无法读取或保存路由日志摘要。"),
         "auto-region" when request.Argument is null => Task.FromResult(Result(true, $"自动选择地区 · {optimizer.Region}")),
         "auto-region" when request.Argument is "any" or "japan" or "us" => Run("正在应用自动选区…",
             () => SetRegion(request.Argument), "无法保存自动选区。"),
@@ -392,6 +398,53 @@ internal sealed class TunnelController : IDisposable
     {
         await CoreSession.CheckRules(path);
         return Result(true, "分流规则已通过 Mihomo 校验。");
+    }
+
+    async Task<CommandResult> ConfigureIkerRules(string command, string input)
+    {
+        byte[] data;
+        if (command is "check-iker-config-data" or "update-iker-config-data")
+        {
+            if (input.Length > (RoutingRules.SharedRulesMaxBytes + 2) / 3 * 4)
+                throw new TunnelException("ikerRule 配置不能超过 256 KiB。");
+            try { data = Convert.FromBase64String(input); }
+            catch (FormatException) { throw new TunnelException("ikerRule 配置数据格式无效。"); }
+        }
+        else
+        {
+            await using var file = File.OpenRead(input);
+            long length = file.Length;
+            if (length > RoutingRules.SharedRulesMaxBytes)
+                throw new TunnelException("ikerRule 配置不能超过 256 KiB。");
+            data = new byte[(int)length];
+            await file.ReadExactlyAsync(data);
+            if (file.ReadByte() >= 0) throw new TunnelException("配置文件正在修改，请重试。");
+        }
+
+        int count = RoutingRules.ValidateSharedRules(data);
+        await CoreSession.CheckRules(null, data);
+        if (command is "check-iker-config" or "check-iker-config-data")
+            return Result(true, $"ikerRule 配置已通过 Mihomo 校验，共 {count} 条规则。");
+
+        RoutingRules.InstallSharedRules(data);
+        return Result(true, session?.Active == true
+            ? $"已保存 {count} 条 ikerRule 配置，下次连接时应用。"
+            : $"已保存 {count} 条 ikerRule 配置。");
+    }
+
+    async Task<CommandResult> ExchangeRouteLogs(string command, string parameters)
+    {
+        var request = JsonSerializer.Deserialize<RuleLogExchangeRequest>(parameters, CommandProtocol.Json);
+        if (request is null || string.IsNullOrWhiteSpace(request.Directory) || request.Days is < 1 or > 14)
+            throw new TunnelException("请指定日志摘要目录和 1–14 天的时间范围。");
+
+        var summary = await Task.Run(() => command == "logs-export"
+            ? JsonSerializer.SerializeToElement(RouteLogExchange.Export(request.Directory, request.Days), CommandProtocol.Json)
+            : JsonSerializer.SerializeToElement(RouteLogExchange.Merge(request.Directory, request.Days), CommandProtocol.Json));
+        return Result(true, command == "logs-export" ? "本机日志摘要已导出。" : "日志摘要已合并。") with
+        {
+            LogSummary = summary
+        };
     }
 
     CommandResult ListRules(string source)

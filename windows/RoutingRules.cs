@@ -2,35 +2,18 @@ using System.IO;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Sockets;
+using System.Text;
 
 namespace PersonalTunnel;
 
 internal static class RoutingRules
 {
     public static string OverridePath => Path.Combine(CoreSession.Home, "routing-overrides.txt");
-
-    static readonly string[] LocalRules =
-    [
-        "DOMAIN,localhost,DIRECT", "DOMAIN-REGEX,^[a-z0-9_-]+$,DIRECT",
-        "DOMAIN-SUFFIX,localhost,DIRECT", "DOMAIN-SUFFIX,local,DIRECT",
-        "DOMAIN-SUFFIX,lan,DIRECT", "DOMAIN-SUFFIX,home.arpa,DIRECT",
-        "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve", "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
-        "IP-CIDR,172.16.0.0/12,DIRECT,no-resolve", "IP-CIDR,192.168.0.0/16,DIRECT,no-resolve",
-        "IP-CIDR,169.254.0.0/16,DIRECT,no-resolve", "IP-CIDR,100.64.0.0/10,DIRECT,no-resolve",
-        "IP-CIDR,224.0.0.0/4,DIRECT,no-resolve", "IP-CIDR6,::1/128,DIRECT,no-resolve",
-        "IP-CIDR6,fc00::/7,DIRECT,no-resolve", "IP-CIDR6,fe80::/10,DIRECT,no-resolve",
-        "IP-CIDR6,ff00::/8,DIRECT,no-resolve"
-    ];
-
-    static readonly string[] RegionalRules =
-    [
-        "GEOSITE,google,Tunnel", "GEOSITE,youtube,Tunnel", "GEOSITE,github,Tunnel",
-        "GEOSITE,openai,Tunnel", "GEOSITE,telegram,Tunnel", "GEOSITE,twitter,Tunnel",
-        "GEOSITE,facebook,Tunnel", "GEOSITE,netflix,Tunnel",
-        "DOMAIN-SUFFIX,cn,DIRECT", "GEOSITE,cn,DIRECT", "GEOSITE,geolocation-!cn,Tunnel",
-        "GEOIP,private,DIRECT", "GEOIP,CN,DIRECT",
-        "MATCH,Tunnel", "MATCH,REJECT"
-    ];
+    public static string SharedRulesPath => Path.Combine(CoreSession.Home, "rules", "ikerRule.yaml");
+    public const int SharedRulesMaxBytes = 256 * 1024;
+    static string BundledIkerRulesPath => Path.Combine(AppContext.BaseDirectory, "rules", "ikerRule.yaml");
+    static readonly UTF8Encoding Utf8 = new(false, true);
+    sealed record SharedRules(string Original, string[] Rules, int OverrideIndex);
 
     const string LoyalDirectory = "rulesets/loyalsoldier-cec50d048ba4";
     static readonly (string Name, string Behavior)[] LoyalProviders =
@@ -59,12 +42,13 @@ internal static class RoutingRules
 
     public static bool IsKnownMode(string? mode) => mode is "ikerRule" or "rules" or "global" or "direct";
 
-    public static void Apply(Dictionary<string, object> config, string? overrideFile = null, string routingMode = "ikerRule")
+    public static void Apply(Dictionary<string, object> config, string? overrideFile = null,
+        string routingMode = "ikerRule", byte[]? sharedRules = null)
     {
         SetGeoSettings(config);
         config["rules"] = routingMode switch
         {
-            "ikerRule" => IkerRules(overrideFile),
+            "ikerRule" => IkerRules(overrideFile, sharedRules),
             "rules" => LoyalRules,
             "global" or "direct" => SwitchableBlocks.First(block => block.Mode == routingMode).Rules,
             _ => throw new TunnelException("不支持的路由策略。")
@@ -97,6 +81,7 @@ internal static class RoutingRules
             };
         }
         if (source == "loyalRules") return LoyalRules;
+        if (source == "ikerConfig") return LoadSharedRules().Original.Split(["\r\n", "\n", "\r"], StringSplitOptions.None);
         if (source == "overrides") return File.Exists(OverridePath) ? File.ReadLines(OverridePath) : [];
         if (!SourceFiles.Contains(source)) throw new TunnelException("无法识别规则来源。");
         var installed = Path.Combine(CoreSession.Home, LoyalDirectory, source);
@@ -123,7 +108,130 @@ internal static class RoutingRules
         return disabled;
     }
 
-    static string[] IkerRules(string? overrideFile) => [.. LocalRules, .. ReadOverrides(overrideFile), .. RegionalRules];
+    static string[] IkerRules(string? overrideFile, byte[]? data = null)
+    {
+        var shared = data is null ? LoadSharedRules() : ParseSharedRules(data);
+        return [.. shared.Rules.Take(shared.OverrideIndex), .. ReadOverrides(overrideFile), .. shared.Rules.Skip(shared.OverrideIndex)];
+    }
+
+    public static int ValidateSharedRules(byte[] data) => ParseSharedRules(data).Rules.Length;
+
+    public static int InstallSharedRules(byte[] data)
+    {
+        int count = ValidateSharedRules(data);
+        string path = SharedRulesPath;
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllBytes(temporary, data);
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally { File.Delete(temporary); }
+        return count;
+    }
+
+    static SharedRules LoadSharedRules()
+    {
+        if (File.Exists(SharedRulesPath))
+        {
+            try { return ParseSharedRules(ReadSharedRulesFile(SharedRulesPath)); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or TunnelException) { }
+        }
+        try { return ParseSharedRules(ReadSharedRulesFile(BundledIkerRulesPath)); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            throw new TunnelException("无法读取随应用提供的 ikerRule.yaml，请检查发行目录。");
+        }
+    }
+
+    static byte[] ReadSharedRulesFile(string path)
+    {
+        using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        if (stream.Length > SharedRulesMaxBytes) throw new TunnelException("ikerRule.yaml 不能超过 256 KiB。");
+        var data = new byte[stream.Length];
+        stream.ReadExactly(data);
+        return data;
+    }
+
+    static SharedRules ParseSharedRules(byte[] data)
+    {
+        if (data.Length > SharedRulesMaxBytes) throw new TunnelException("ikerRule.yaml 不能超过 256 KiB。");
+        string original;
+        try { original = Utf8.GetString(data).TrimStart('\uFEFF'); }
+        catch (DecoderFallbackException) { throw new TunnelException("ikerRule.yaml 必须使用 UTF-8 编码。"); }
+
+        using var reader = new StringReader(original);
+        var rules = new List<string>();
+        int number = 0;
+        int overrideIndex = -1;
+        bool header = false;
+        bool proxyFallback = false;
+        bool rejectFallback = false;
+        while (reader.ReadLine() is { } raw)
+        {
+            number++;
+            var line = raw.TrimEnd();
+            if (line == "  # personal-overrides")
+            {
+                if (!header || overrideIndex >= 0 || proxyFallback) throw InvalidShared(number);
+                overrideIndex = rules.Count;
+                continue;
+            }
+            if (line.Length == 0 || line.TrimStart().StartsWith('#')) continue;
+            if (!header && line == "rules:")
+            {
+                header = true;
+                continue;
+            }
+            if (!header || !line.StartsWith("  - '", StringComparison.Ordinal) || !line.EndsWith('\''))
+                throw InvalidShared(number);
+            var value = line[5..^1];
+            if (value.Length == 0 || value.Contains('\'') || value.Any(char.IsControl)) throw InvalidShared(number);
+            var fields = value.Split(',');
+            if (fields.Any(field => field.Length == 0 || field != field.Trim())) throw InvalidShared(number);
+            if (value == "MATCH,PROXY" && overrideIndex >= 0 && !proxyFallback)
+            {
+                proxyFallback = true;
+                rules.Add($"MATCH,{CoreSession.Group}");
+            }
+            else if (value == "MATCH,REJECT" && proxyFallback && !rejectFallback)
+            {
+                rejectFallback = true;
+                rules.Add(value);
+            }
+            else if (!proxyFallback && IsSharedRule(fields))
+            {
+                if (fields[2] == "PROXY") fields[2] = CoreSession.Group;
+                rules.Add(string.Join(',', fields));
+            }
+            else throw InvalidShared(number);
+        }
+        if (!rejectFallback) throw new TunnelException("ikerRule.yaml 缺少本机例外位置或末尾的代理和拒绝规则。");
+        return new(original, rules.ToArray(), overrideIndex);
+    }
+
+    static bool IsSharedRule(string[] fields)
+    {
+        if (fields.Length is < 3 or > 4 || fields[2] is not ("DIRECT" or "PROXY" or "REJECT"))
+            return false;
+        string kind = fields[0], target = fields[1];
+        if (fields.Length == 4 && (fields[3] != "no-resolve" || kind is not ("GEOIP" or "IP-CIDR" or "IP-CIDR6")))
+            return false;
+        return kind switch
+        {
+            "DOMAIN" or "DOMAIN-SUFFIX" => target.Length <= 253 && Uri.CheckHostName(target) == UriHostNameType.Dns &&
+                target.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_'),
+            "DOMAIN-KEYWORD" => target.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_'),
+            "DOMAIN-REGEX" => target.Length <= 512,
+            "GEOIP" or "GEOSITE" => target.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '!' or '@'),
+            "IP-CIDR" or "IP-CIDR6" => IPNetwork.TryParse(target, out var network) && network.PrefixLength > 0 &&
+                network.BaseAddress.AddressFamily == (kind == "IP-CIDR" ? AddressFamily.InterNetwork : AddressFamily.InterNetworkV6),
+            _ => false
+        };
+    }
+
+    static TunnelException InvalidShared(int line) => new($"ikerRule.yaml 第 {line} 行格式无效。");
 
     static void SetGeoSettings(Dictionary<string, object> config)
     {

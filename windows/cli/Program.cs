@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
@@ -23,8 +24,13 @@ const string usage = """
       latency start|status|cancel    测试候选节点、查看逐项结果或取消本轮
       show latency                   打开节点测速结果页
       show rules                     查看路由匹配顺序、例外和内置规则集
-      rules list [--overrides]       输出当前策略的有序规则或本机例外文本
-      rules check [--file <路径>]    用 Mihomo 校验分流规则
+      rules list [--overrides | --iker-config]  查看生效规则、本机例外或共享配置
+      rules check [--file <路径> | --config <路径>]  用 Mihomo 校验分流规则
+      rules update --file <路径>     校验并保存 ikerRule 配置
+      rules update --github           从公开的 GitHub 仓库同步 ikerRule
+      rules publish --file <路径> --github-token-stdin [--expect-sha <文件 SHA>]  校验并发布 ikerRule 到 GitHub
+      logs export --dir <目录> [--days 1–14]  导出最近的规则统计，默认 7 天
+      logs merge --dir <目录> [--days 1–14]   合并已导出的规则统计，默认 7 天
       disconnect                     断开连接
       show                           打开图形界面
       shutdown                       断开并退出后台进程
@@ -39,7 +45,43 @@ if (args is [] or ["--help"] or ["-h"] or ["help"])
 
 try
 {
-    CommandRequest? request = args switch
+    CommandRequest? request;
+    string? publishToken = null;
+    string? expectedSha = null;
+    if (args is ["rules", "update", "--github"])
+    {
+        var download = await GitHubRuleFile.Download();
+        if (download.Content is null)
+            return Print(new(false, download.Error ?? "无法下载 ikerRule 配置。"), 1);
+        request = new("update-iker-config-data", download.Content);
+    }
+    else if (args is ["rules", "publish", "--file", var configPath, "--github-token-stdin", .. var options] &&
+             options is [] or ["--expect-sha", _])
+    {
+        if (options is ["--expect-sha", var suppliedSha])
+        {
+            if (!GitHubRuleFile.IsBlobSha(suppliedSha))
+                return Print(new(false, "预期文件 SHA 必须是 40 位十六进制数。"), 2);
+            expectedSha = suppliedSha;
+        }
+        publishToken = ReadGitHubToken();
+        if (publishToken is null)
+            return Print(new(false, "请通过标准输入传入有仓库 Contents 写入权限的 GitHub 令牌。"), 2);
+        byte[]? content;
+        try
+        {
+            await using var file = File.OpenRead(Path.GetFullPath(configPath));
+            content = await GitHubRuleFile.ReadConfig(file);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return Print(new(false, "无法读取待发布的 ikerRule 配置。"), 1);
+        }
+        if (content is null || content.Length == 0)
+            return Print(new(false, "待发布的 ikerRule 配置为空或超过 256 KiB。"), 1);
+        request = new("check-iker-config-data", Convert.ToBase64String(content));
+    }
+    else request = args switch
     {
         [var command] when command is "status" or "update" or "refresh-quota" or "routing-mode" or "nodes" or "delay" or "disconnect" or "show" or "shutdown" or "auto-region"
             => new(command),
@@ -54,11 +96,19 @@ try
         ["show", "rules"] => new("show-rules"),
         ["rules", "list"] => new("list-rules", "rules"),
         ["rules", "list", "--overrides"] => new("list-rules", "overrides"),
+        ["rules", "list", "--iker-config"] => new("list-rules", "ikerConfig"),
         ["import", "--url-stdin"] when Console.IsInputRedirected => new("import-url", Console.ReadLine()),
         ["connect"] or ["connect", "--proxy"] => new("connect", "proxy"),
         ["connect", "--tun"] => new("connect", "tun"),
         ["rules", "check"] => new("check-rules"),
         ["rules", "check", "--file", var path] => new("check-rules", Path.GetFullPath(path)),
+        ["rules", "check", "--config", var path] => new("check-iker-config", Path.GetFullPath(path)),
+        ["rules", "update", "--file", var path] => new("update-iker-config", Path.GetFullPath(path)),
+        ["logs", var action, "--dir", var path] when action is "export" or "merge" =>
+            LogExchange(action, path, 7),
+        ["logs", var action, "--dir", var path, "--days", var number] when
+            action is "export" or "merge" && int.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out int days) &&
+            days is >= 1 and <= 14 => LogExchange(action, path, days),
         ["select", var node] when node.Length > 0 => new("select", node),
         _ => null
     };
@@ -85,6 +135,8 @@ try
             return Print(new(false, "无法连接 PersonalTunnel。请检查是否有旧版或以不同权限启动的客户端。"), 3);
     }
     var result = await CommandProtocol.Exchange(pipe, request);
+    if (result.Ok && publishToken is not null && request.Argument is { } validatedContent)
+        result = await GitHubRuleFile.Publish(publishToken, validatedContent, expectedSha);
     return Print(result, result.Ok ? 0 : 1);
 }
 catch (OperationCanceledException)
@@ -98,6 +150,16 @@ catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or S
 catch (ArgumentException)
 {
     return Print(new(false, "命令参数无效。"), 2);
+}
+
+static CommandRequest LogExchange(string action, string path, int days) => new("logs-" + action,
+    JsonSerializer.Serialize(new RuleLogExchangeRequest(Path.GetFullPath(path), days), CommandProtocol.Json));
+
+static string? ReadGitHubToken()
+{
+    var token = Console.IsInputRedirected ? Console.ReadLine()?.Trim() : null;
+    return string.IsNullOrEmpty(token) || token.Length > 1024 || token.Any(c => c is <= ' ' or >= '\u007F')
+        ? null : token;
 }
 
 static async Task<bool> Connect(NamedPipeClientStream pipe, int milliseconds)

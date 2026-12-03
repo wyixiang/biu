@@ -9,6 +9,7 @@ using System.Text.Json;
 namespace PersonalTunnel;
 
 internal sealed record CommandRequest(string Command, string? Argument = null);
+internal sealed record RuleLogExchangeRequest(string Directory, int Days);
 
 internal sealed record TunnelState(bool ProfileLoaded, bool Connected, string? Mode, string? SelectedNode,
     string[] Nodes, int? ProxyPort, bool Busy, string LogDirectory, string RuleOverridesPath,
@@ -31,7 +32,8 @@ internal sealed record LatencyReport(DateTimeOffset StartedAt, DateTimeOffset? F
     string Status, string? Notice = null, string Region = "any");
 
 internal sealed record CommandResult(bool Ok, string Message, TunnelState? State = null,
-    int? ImportedNodes = null, int? LatencyMs = null, LatencyReport? Report = null, string[]? Rules = null);
+    int? ImportedNodes = null, int? LatencyMs = null, LatencyReport? Report = null, string[]? Rules = null,
+    JsonElement? LogSummary = null);
 
 internal static class CommandProtocol
 {
