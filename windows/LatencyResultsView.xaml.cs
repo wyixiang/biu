@@ -50,6 +50,8 @@ public partial class LatencyResultsView : UserControl
             : $"{RegionName(region)}  ·  下载测速覆盖延迟前 30%{(direct ? "" : "及当前节点")}，每个最多 512 KiB";
 
         string? active = state.ActiveNode;
+        TestCurrentLatency.Visibility = state.Connected && !direct ? Visibility.Visible : Visibility.Collapsed;
+        TestCurrentLatency.IsEnabled = active is not null && !state.Busy && !running;
         var activeResult = active is null ? null : latest.GetValueOrDefault(active);
         string ping = activeResult is null ? "" : $"   {TunnelMetrics.NodeDelay(activeResult)}";
         string time = activeResult?.TestedAt is { } at ? $"（{at.ToLocalTime():HH:mm:ss}）" : "";
@@ -109,6 +111,15 @@ public partial class LatencyResultsView : UserControl
         actionError = null;
         bool stop = controller.Report?.Status == "running";
         var result = await controller.Execute(new(stop ? "latency-cancel" : "latency-start"));
+        if (!result.Ok) actionError = result.Message;
+        redraw?.Invoke();
+    }
+
+    async void TestCurrentClick(object sender, RoutedEventArgs e)
+    {
+        if (controller is null) return;
+        actionError = null;
+        var result = await controller.Execute(new("delay"));
         if (!result.Ok) actionError = result.Message;
         redraw?.Invoke();
     }

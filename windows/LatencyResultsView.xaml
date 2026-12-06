@@ -12,7 +12,11 @@
                   Style="{DynamicResource PrimaryButton}" VerticalAlignment="Center"/>
           <TextBlock Text="节点测速" FontSize="24" FontWeight="SemiBold"/>
         </DockPanel>
-        <TextBlock x:Name="CurrentLatency" Margin="0,8,0,0" TextWrapping="Wrap" FontWeight="SemiBold"/>
+        <DockPanel Margin="0,8,0,0">
+          <Button x:Name="TestCurrentLatency" DockPanel.Dock="Right" Content="测当前延迟" Click="TestCurrentClick"
+                  VerticalAlignment="Center" Padding="9,4" Margin="8,0,0,0" Visibility="Collapsed"/>
+          <TextBlock x:Name="CurrentLatency" TextWrapping="Wrap" FontWeight="SemiBold"/>
+        </DockPanel>
         <TextBlock x:Name="TestScope" Style="{DynamicResource Caption}" TextWrapping="Wrap" Margin="0,3,0,0"/>
         <TextBlock x:Name="LatencyCountdown" Margin="0,4,0,0" Foreground="{DynamicResource Accent}" Typography.NumeralAlignment="Tabular"/>
       </StackPanel>

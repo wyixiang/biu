@@ -107,8 +107,6 @@ public partial class MainWindow : Window
         HeroNode.ToolTip = state.Connected ? HeroNode.Text : null;
         if (!state.Connected) LiveTrend.Clear();
         UpdateTraffic();
-        Delay.Visibility = ShowIf(state.Connected && !direct);
-        Delay.IsEnabled = idle;
         RefreshLatency();
         RefreshCountdown();
 
@@ -528,12 +526,6 @@ public partial class MainWindow : Window
         var result = await controller.Execute(new("routing-mode", mode));
         Refresh();
         ShowResult(result);
-    }
-
-    async void DelayClick(object sender, RoutedEventArgs args)
-    {
-        OpenLatencyPage();
-        ShowResult(await controller.Execute(new("delay")));
     }
 
     void OnClosing(object? sender, CancelEventArgs args)

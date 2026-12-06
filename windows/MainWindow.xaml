@@ -263,10 +263,8 @@
 
           <Border Style="{StaticResource Card}" Margin="0,12,0,0" Padding="15,10">
             <DockPanel>
-              <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
-                <Button x:Name="Delay" Content="测当前延迟" Click="DelayClick" Padding="9,5" Margin="0,0,6,0"/>
-                <Button x:Name="LatencyPageButton" Content="节点测速" Click="OpenLatencyClick" Padding="9,5"/>
-              </StackPanel>
+              <Button x:Name="LatencyPageButton" DockPanel.Dock="Right" Content="节点测速" Click="OpenLatencyClick"
+                      VerticalAlignment="Center" Padding="9,5" Margin="8,0,0,0"/>
               <StackPanel>
                 <TextBlock x:Name="QualitySummary" TextWrapping="Wrap" FontWeight="SemiBold"/>
                 <WrapPanel Margin="0,4,0,0">
