@@ -1,4 +1,5 @@
 using System.IO;
+using System.Net;
 using System.Security.Principal;
 using System.Text.Json;
 
@@ -8,6 +9,7 @@ internal sealed class TunnelController : IDisposable
 {
     static readonly TimeSpan SubscriptionRecoveryInterval = TimeSpan.FromMinutes(3);
     static readonly TimeSpan ActivePathCheckInterval = TimeSpan.FromSeconds(30);
+    const int MaxRecoveryProbes = 6;
     CoreSession? session;
     SystemProxy? systemProxy;
     bool manageProxy;
@@ -168,7 +170,7 @@ internal sealed class TunnelController : IDisposable
             () => ImportYaml(path), "无法读取该配置文件。"),
         "connect" when request.Argument is "proxy" or "tun" => Run("正在启动 Mihomo…",
             () => Connect(request.Argument), "连接失败，请检查是否已有其他代理客户端正在运行。"),
-        "disconnect" => Run("正在断开…", () => { Stop(); return Task.FromResult(Result(true, "已断开")); },
+        "disconnect" => Run("正在断开…", Disconnect,
             "断开时无法恢复 Windows 代理设置。"),
         "select" when request.Argument is { } node => Run("正在切换节点…",
             () => Select(node), "切换节点失败。"),
@@ -376,6 +378,15 @@ internal sealed class TunnelController : IDisposable
     CoreSession RequireConnection() => session is { Active: true } active
         ? active : throw new TunnelException("请先连接。");
 
+    Task<CommandResult> Disconnect()
+    {
+        if (session is { } current)
+            diagnostics.Write("disconnect_requested", new { mode, routingMode, current.ProxyPort,
+                node = TunnelDiagnostics.Node(State.ActiveNode) });
+        Stop();
+        return Task.FromResult(Result(true, "已断开"));
+    }
+
     async Task<CommandResult> Select(string node)
     {
         var active = RequireConnection();
@@ -463,6 +474,8 @@ internal sealed class TunnelController : IDisposable
         int version = profileVersion;
         var roundId = Guid.NewGuid();
         var settings = NodeCheckSettings.Load();
+        diagnostics.Write("manual_report_started", new { roundId, region, routingMode, current.ProxyPort,
+            active = TunnelDiagnostics.Node(State.ActiveNode), nodes = candidates.Length });
         latencyReports.Start(candidates, region, CaptureMeasurementNode(current),
             node => current.ProbeLatency(node, default, manual: true, settings: settings),
             async (node, token) => await NodeOptimizer.DownloadSpeed(await current.SelectReportProbe(node, token), token),
@@ -690,11 +703,19 @@ internal sealed class TunnelController : IDisposable
             {
                 if (measuredMember is null) return;
                 var first = await NodeOptimizer.ProbeTransfer(current, measuredMember, pending.Token);
-                if (!first.Passed || promptedBy.HasValue) LogPathProbe(roundId, promptedBy, trigger, measuredMember, 1, first);
+                if (!first.Passed || promptedBy.HasValue)
+                    LogPathProbe(roundId, promptedBy, trigger, measuredMember, 1, first, "active_node");
                 if (first.Passed) return;
-                await Task.Delay(500, pending.Token);
-                var second = await NodeOptimizer.ProbeTransfer(current, measuredMember, pending.Token);
-                LogPathProbe(roundId, promptedBy, trigger, measuredMember, 2, second);
+                var listenerProbe = LogTrafficProxyProbe(current, roundId, promptedBy, trigger, measuredMember,
+                    "traffic_proxy_before_switch", pending.Token);
+                TransferProbe second;
+                try
+                {
+                    await Task.Delay(500, pending.Token);
+                    second = await NodeOptimizer.ProbeTransfer(current, measuredMember, pending.Token);
+                }
+                finally { await listenerProbe; }
+                LogPathProbe(roundId, promptedBy, trigger, measuredMember, 2, second, "active_node");
                 if (second.Passed) return;
                 nextPathCheck = DateTimeOffset.Now.AddMinutes(1);
             }
@@ -704,8 +725,7 @@ internal sealed class TunnelController : IDisposable
                     restrictRegion: false, confirmFailures: confirm, settings: settings);
             if (pending.IsCancellationRequested || session != current || !current.Active || activeNode != currentNode)
                 return;
-            if (checkActivePath && (routingMode == "direct" || selectedNode != CoreSession.Automatic || measuredMember != State.ActiveNode))
-                return;
+            if (checkActivePath && !StillChecking(current, currentNode, measuredMember)) return;
             if (Busy)
             {
                 nextNodeCheck = DateTimeOffset.Now.AddMinutes(1);
@@ -736,7 +756,20 @@ internal sealed class TunnelController : IDisposable
             }
 
             var decision = optimizer.Evaluate(samples, currentNode, now, settings, checkActivePath ? measuredMember : null);
-            nextNodeCheck = now + (noReachableNodes ? SubscriptionRecoveryInterval : decision.NextCheck);
+            if (checkActivePath && measuredMember is not null)
+            {
+                var replacement = await VerifyReplacement(current, roundId, promptedBy, trigger, measuredMember,
+                    samples, decision.SwitchTo, pending.Token);
+                pending.Token.ThrowIfCancellationRequested();
+                if (!StillChecking(current, currentNode, measuredMember) || version != profileVersion || Busy)
+                {
+                    LogNodeRound(roundId, trigger, measuredMember, samples, "recovery_state_changed", null);
+                    return;
+                }
+                decision = replacement is not null ? new(replacement, settings.NormalInterval, "active_transfer_failed")
+                    : new(null, SubscriptionRecoveryInterval, "no_verified_replacement");
+            }
+            nextNodeCheck = DateTimeOffset.Now + (noReachableNodes ? SubscriptionRecoveryInterval : decision.NextCheck);
             LogNodeRound(roundId, trigger, measuredMember, samples, decision.Reason, decision.SwitchTo);
             if (decision.SwitchTo is { } node)
             {
@@ -759,6 +792,9 @@ internal sealed class TunnelController : IDisposable
                 }
                 else if (switched.Ok && checkActivePath && node != measuredMember)
                     RecordSubscriptionEvent($"当前节点连续传输失败 · 已切换到 {TunnelDiagnostics.Node(node)}");
+                if (switched.Ok && checkActivePath)
+                    await LogTrafficProxyProbe(current, roundId, promptedBy, trigger, node,
+                        "traffic_proxy_after_switch", pending.Token);
             }
         }
         catch (OperationCanceledException) when (pending.IsCancellationRequested) { }
@@ -771,6 +807,37 @@ internal sealed class TunnelController : IDisposable
             }
         }
         finally { if (nodeProbe == pending) nodeProbe = null; }
+    }
+
+    bool StillChecking(CoreSession current, string selection, string? member) =>
+        session == current && current.Active && activeNode == selection && routingMode != "direct" &&
+        selectedNode == CoreSession.Automatic && State.ActiveNode == member;
+
+    async Task<string?> VerifyReplacement(CoreSession current, Guid roundId, Guid? promptedBy, string trigger,
+        string measuredMember, NodeMeasurement[] samples, string? proposed, CancellationToken token)
+    {
+        // The same transfer that failed on the active node must work on the replacement.
+        var candidates = samples.Where(sample => sample.Name != measuredMember && optimizer.Matches(sample.Name))
+            .OrderByDescending(sample => sample.Name == proposed)
+            .ThenByDescending(sample => sample.DownloadMbps is > 0)
+            .ThenBy(sample => sample.LatencyMs ?? int.MaxValue)
+            .Take(MaxRecoveryProbes);
+        int attempt = 0;
+        foreach (var candidate in candidates)
+        {
+            var result = await NodeOptimizer.ProbeTransfer(current, candidate.Name, token);
+            LogPathProbe(roundId, promptedBy, trigger, candidate.Name, ++attempt, result, "replacement_node");
+            if (result.Passed) return candidate.Name;
+        }
+        return null;
+    }
+
+    async Task LogTrafficProxyProbe(CoreSession current, Guid roundId, Guid? promptedBy, string trigger,
+        string node, string path, CancellationToken token)
+    {
+        var proxy = new WebProxy($"http://127.0.0.1:{current.ProxyPort}");
+        var result = await NodeOptimizer.ProbeProxyTransfer(proxy, token);
+        LogPathProbe(roundId, promptedBy, trigger, node, 1, result, path, current.ProxyPort);
     }
 
     void CancelNodeProbe()
@@ -857,9 +924,11 @@ internal sealed class TunnelController : IDisposable
         return "keep_current";
     }
 
-    void LogPathProbe(Guid roundId, Guid? promptedBy, string trigger, string node, int attempt, TransferProbe result) =>
+    void LogPathProbe(Guid roundId, Guid? promptedBy, string trigger, string node, int attempt, TransferProbe result,
+        string path, int? proxyPort = null) =>
         diagnostics.Write("path_probe", new { roundId, promptedBy, trigger, node = TunnelDiagnostics.Node(node),
-            region = optimizer.Region, routingMode, attempt, result.Passed, result.Failure, result.HttpStatus });
+            region = optimizer.Region, routingMode, path, proxyPort, host = NodeOptimizer.TransferProbeHost, attempt,
+            result.Passed, result.Failure, result.HttpStatus, result.ElapsedMs, socketError = result.SocketError?.ToString() });
 
     void LogNodeRound(Guid roundId, string trigger, string? active, NodeMeasurement[] samples, string reason, string? proposed) =>
         diagnostics.Write("node_check", new { roundId, trigger, region = optimizer.Region, routingMode,

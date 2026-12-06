@@ -3,15 +3,18 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Text.RegularExpressions;
 
 namespace PersonalTunnel;
 
 internal sealed record NodeDecision(string? SwitchTo, TimeSpan NextCheck, string Reason = "keep_current");
-internal readonly record struct TransferProbe(bool Passed, string? Failure = null, int? HttpStatus = null);
+internal readonly record struct TransferProbe(bool Passed, string? Failure = null, int? HttpStatus = null,
+    long? ElapsedMs = null, SocketError? SocketError = null);
 
 internal sealed partial class NodeOptimizer
 {
+    internal const string TransferProbeHost = "speed.cloudflare.com";
     const int SampleBytes = 512 * 1024;
     static readonly TimeSpan FailureInterval = TimeSpan.FromMinutes(3);
     static readonly TimeSpan MinimumDwell = TimeSpan.FromMinutes(90);
@@ -151,11 +154,12 @@ internal sealed partial class NodeOptimizer
         var normalInterval = round.NormalInterval;
         var incumbent = samples.FirstOrDefault(x => x.Name == active);
         var warning = TrackSevere(samples, active, now);
-        var eligible = samples.Where(x => Matches(x.Name) && x.LatencyMs is > 0 && x.DownloadMbps is > 0).ToArray();
-        bool needsRecovery = failedPath is not null && !eligible.Any(x => x.Name == failedPath);
+        // A later speed sample can succeed on an otherwise intermittent path.
+        var eligible = samples.Where(x => x.Name != failedPath && Matches(x.Name) &&
+            x.LatencyMs is > 0 && x.DownloadMbps is > 0).ToArray();
         if (eligible.Length == 0)
         {
-            if (needsRecovery) return new(null, FailureInterval, "no_verified_replacement");
+            if (failedPath is not null) return new(null, FailureInterval, "no_verified_replacement");
             if (active == CoreSession.Blocked || incumbent is { LatencyMs: null })
             {
                 var reachable = samples.Where(x => Matches(x.Name) && x.LatencyMs is > 0)
@@ -183,7 +187,7 @@ internal sealed partial class NodeOptimizer
             .OrderByDescending(x => x.Score).ThenBy(x => x.Measurement.LatencyMs)
             .ThenBy(x => x.Measurement.Name, StringComparer.Ordinal).ToArray();
         var leader = ranking[0];
-        if (needsRecovery) return new(leader.Measurement.Name, normalInterval, "active_transfer_failed");
+        if (failedPath is not null) return new(leader.Measurement.Name, normalInterval, "active_transfer_failed");
         if (awaitingFirstMeasurement || !Matches(active)) return new(leader.Measurement.Name, normalInterval, "initial_selection");
 
         if (warning is { } confirmed)
@@ -294,14 +298,33 @@ internal sealed partial class NodeOptimizer
         catch (IOException) { return new(false, "probe_selector_io"); }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { return new(false, "probe_selector_timeout"); }
 
+        return await ProbeProxyTransfer(core.ProbeProxy(), cancellation);
+    }
+
+    internal static async Task<TransferProbe> ProbeProxyTransfer(WebProxy proxy, CancellationToken cancellation)
+    {
+        var clock = Stopwatch.StartNew();
         try
         {
-            var sample = await DownloadSample(core.ProbeProxy(), cancellation, sampleBytes: 4096, timeoutMs: 5000);
-            return sample.Speed is > 0 ? new(true) : new(false, sample.Failure, sample.HttpStatus);
+            var sample = await DownloadSample(proxy, cancellation, sampleBytes: 4096, timeoutMs: 5000);
+            return new(sample.Speed is > 0, sample.Failure, sample.HttpStatus, clock.ElapsedMilliseconds);
         }
-        catch (HttpRequestException ex) { return new(false, ex.HttpRequestError.ToString(), (int?)ex.StatusCode); }
-        catch (IOException) { return new(false, "read_error"); }
-        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { return new(false, "timeout"); }
+        catch (HttpRequestException ex)
+        {
+            return new(false, ex.HttpRequestError.ToString(), (int?)ex.StatusCode, clock.ElapsedMilliseconds, FindSocketError(ex));
+        }
+        catch (IOException ex) { return new(false, "read_error", ElapsedMs: clock.ElapsedMilliseconds, SocketError: FindSocketError(ex)); }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+        {
+            return new(false, "timeout", ElapsedMs: clock.ElapsedMilliseconds);
+        }
+    }
+
+    static SocketError? FindSocketError(Exception? error)
+    {
+        for (; error is not null; error = error.InnerException)
+            if (error is SocketException socket) return socket.SocketErrorCode;
+        return null;
     }
 
     internal static async Task<double?> DownloadSpeed(WebProxy proxy, CancellationToken cancellation) =>
@@ -316,7 +339,7 @@ internal sealed partial class NodeOptimizer
         {
             Proxy = proxy, UseProxy = true, AllowAutoRedirect = false
         });
-        using var response = await client.GetAsync($"https://speed.cloudflare.com/__down?bytes={sampleBytes}",
+        using var response = await client.GetAsync($"https://{TransferProbeHost}/__down?bytes={sampleBytes}",
             HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         if (response.StatusCode != HttpStatusCode.OK) return (null, "http_status", (int)response.StatusCode);
 
