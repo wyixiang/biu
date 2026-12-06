@@ -521,9 +521,11 @@ internal sealed class CoreSession : IDisposable
 
     string Config(int controller, string provider, bool tun, bool auxiliary)
     {
-        var dns = new Dictionary<string, object> { ["enable"] = tun, ["ipv6"] = true, ["enhanced-mode"] = "fake-ip" };
+        string? uplink = tun ? null : WindowsProxyRoute.UplinkBehindTunnel();
+        var dns = new Dictionary<string, object> { ["enable"] = tun || uplink is not null, ["ipv6"] = true };
         if (tun)
         {
+            dns["enhanced-mode"] = "fake-ip";
             dns["default-nameserver"] = new[] { "223.5.5.5" };
             dns["nameserver"] = new[] { "https://1.1.1.1/dns-query", "https://223.5.5.5/dns-query" };
             dns["proxy-server-nameserver"] = new[] { "https://223.5.5.5/dns-query" };
@@ -534,6 +536,14 @@ internal sealed class CoreSession : IDisposable
                 ["geosite:cn"] = ["https://223.5.5.5/dns-query", "https://doh.pub/dns-query"],
                 ["+.local,+.lan,+.home.arpa,localhost"] = ["system"]
             };
+        }
+        else if (uplink is not null)
+        {
+            // Resolve node hosts outside the active TUN's fake-IP DNS while keeping system DNS for other names.
+            dns["default-nameserver"] = new[] { "223.5.5.5" };
+            dns["nameserver"] = new[] { "system" };
+            dns["proxy-server-nameserver"] = new[] { "https://223.5.5.5/dns-query" };
+            dns["use-system-hosts"] = false;
         }
 
         var groups = new List<object>
@@ -547,10 +557,13 @@ internal sealed class CoreSession : IDisposable
                 ["tolerance"] = 50, ["exclude-filter"] = ProviderNotice,
                 ["empty-fallback"] = Blocked }
         };
-        var providers = new Dictionary<string, object> { [MainProvider] = new { type = "file", path = provider } };
+        var fileProvider = new Dictionary<string, object> { ["type"] = "file", ["path"] = provider };
+        if (uplink is not null)
+            fileProvider["override"] = new Dictionary<string, string> { ["interface-name"] = uplink };
+        var providers = new Dictionary<string, object> { [MainProvider] = fileProvider };
         // Each provider owns its own Mihomo health history. The manual report must not
         // change the history consulted by the active url-test group.
-        if (!auxiliary) providers[ReportProvider] = new { type = "file", path = provider };
+        if (!auxiliary) providers[ReportProvider] = fileProvider;
         var config = new Dictionary<string, object>
         {
             ["mixed-port"] = ProxyPort,

@@ -3,6 +3,9 @@ using System.ComponentModel;
 using Microsoft.Win32;
 using Microsoft.Win32.SafeHandles;
 using System.IO;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -88,6 +91,45 @@ internal sealed class KillOnCloseJob : IDisposable
     static extern bool SetInformationJobObject(SafeFileHandle job, int info, ref JobExtendedLimits value, uint length);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
+}
+
+internal static class WindowsProxyRoute
+{
+    // Windows reports Wintun adapters as IF_TYPE_PROP_VIRTUAL.
+    const NetworkInterfaceType ProprietaryVirtual = (NetworkInterfaceType)53;
+
+    public static string? UplinkBehindTunnel()
+    {
+        if (GetBestInterface(0, out uint routeIndex) != 0) return null;
+
+        try
+        {
+            var adapters = NetworkInterface.GetAllNetworkInterfaces()
+                .Where(adapter => adapter.OperationalStatus == OperationalStatus.Up &&
+                    adapter.Supports(NetworkInterfaceComponent.IPv4))
+                .Select(adapter => (Adapter: adapter, Properties: adapter.GetIPProperties()))
+                .ToArray();
+            var routed = adapters.FirstOrDefault(adapter => adapter.Properties.GetIPv4Properties()?.Index == routeIndex);
+            if (routed.Adapter?.NetworkInterfaceType is not (NetworkInterfaceType.Tunnel or ProprietaryVirtual))
+                return null;
+
+            // Leave routing to Windows when there is more than one plausible uplink.
+            var uplinks = adapters.Where(adapter => adapter.Adapter.NetworkInterfaceType is not
+                    (NetworkInterfaceType.Tunnel or ProprietaryVirtual or NetworkInterfaceType.Loopback) &&
+                adapter.Properties.GatewayAddresses.Any(gateway => gateway.Address.AddressFamily == AddressFamily.InterNetwork &&
+                    !gateway.Address.Equals(IPAddress.Any)))
+                .Take(2)
+                .ToArray();
+            return uplinks.Length == 1 ? uplinks[0].Adapter.Name : null;
+        }
+        catch (NetworkInformationException)
+        {
+            return null;
+        }
+    }
+
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    static extern uint GetBestInterface(uint destination, out uint index);
 }
 
 internal sealed class SystemProxy : IDisposable
