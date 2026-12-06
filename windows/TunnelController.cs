@@ -9,6 +9,7 @@ internal sealed class TunnelController : IDisposable
     static readonly TimeSpan SubscriptionRecoveryInterval = TimeSpan.FromMinutes(3);
     CoreSession? session;
     SystemProxy? systemProxy;
+    bool manageProxy;
     readonly NodeOptimizer optimizer = new();
     readonly NodeFailureTracker failures = new();
     string? activeSubscription;
@@ -69,11 +70,12 @@ internal sealed class TunnelController : IDisposable
     public long? DownloadBytesPerSecond { get; private set; }
     public long? UploadBytesPerSecond { get; private set; }
 
-    public TunnelController()
+    public TunnelController(bool manageProxy = true)
     {
+        this.manageProxy = manageProxy;
         try
         {
-            SystemProxy.Recover();
+            if (manageProxy) SystemProxy.Recover();
             if (File.Exists(RoutingModePath))
             {
                 var saved = File.ReadAllText(RoutingModePath).Trim();
@@ -83,6 +85,45 @@ internal sealed class TunnelController : IDisposable
             ReadProfileInfo();
         }
         catch { Message = "无法恢复上次设置，可重新导入订阅。"; }
+    }
+
+    public Task<CommandResult> KeepTunnel() => Run("正在保留当前连接…", async () =>
+    {
+        var current = RequireConnection();
+        CancelNodeProbe();
+        latencyReports.Cancel("biu 正在退出，测速已取消。");
+        var snapshot = new HeldTunnel(TunnelHandoff.Version, Guid.NewGuid(), current.Snapshot(), mode!,
+            routingMode, selectedNode, Quota.SourceId(activeSubscription));
+        await TunnelHandoff.Hold(snapshot);
+        current.ReleaseToHelper();
+        manageProxy = false;
+        return Result(true, "当前连接已由后台助手保留。");
+    }, "无法保留连接，biu 仍保持运行。");
+
+    public async Task PrepareResume(HeldTunnel held)
+    {
+        var proxy = held.Mode == "proxy" ? SystemProxy.Resume(held.Core.ProxyPort) : null;
+        var resumed = await CoreSession.Resume(held.Core, held.RoutingMode);
+        session = resumed.Session;
+        systemProxy = proxy;
+        nodes = resumed.Nodes;
+        activeNode = resumed.ActiveNode;
+        selectedNode = held.SelectedNode is { } selected && nodes.Contains(selected) ? selected
+            : nodes.Contains(activeNode) ? activeNode : nodes[0];
+        mode = held.Mode;
+        routingMode = held.RoutingMode;
+        activeSubscription = Quota.SourceId(Subscription) == held.SubscriptionId ? Subscription : null;
+        nextNodeCheck = DateTimeOffset.Now.AddMinutes(1);
+        Message = ConnectedMessage();
+    }
+
+    public void CompleteResume(TunnelHandoff handoff)
+    {
+        var current = RequireConnection();
+        handoff.Complete();
+        manageProxy = true;
+        current.AcceptHandoff();
+        _ = MonitorTraffic(current);
     }
 
     public Task<CommandResult> Execute(CommandRequest request) => request.Command switch
@@ -767,8 +808,11 @@ internal sealed class TunnelController : IDisposable
         awaitingSubscriptionRecovery = false;
         try
         {
-            if (systemProxy is null) SystemProxy.Recover();
-            else systemProxy.Dispose();
+            if (manageProxy)
+            {
+                if (systemProxy is null) SystemProxy.Recover();
+                else systemProxy.Dispose();
+            }
         }
         finally
         {

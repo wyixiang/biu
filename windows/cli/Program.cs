@@ -32,6 +32,7 @@ const string usage = """
       logs merge --dir <目录> [--days 1–14]   合并已导出的规则统计，默认 7 天
       disconnect                     断开连接
       show                           打开图形界面
+      keep-tunnel                    保留当前隧道并退出 biu
       shutdown                       断开并退出后台进程
     """;
 
@@ -82,7 +83,7 @@ try
     }
     else request = args switch
     {
-        [var command] when command is "status" or "update" or "refresh-quota" or "routing-mode" or "nodes" or "delay" or "disconnect" or "show" or "shutdown" or "auto-region"
+        [var command] when command is "status" or "update" or "refresh-quota" or "routing-mode" or "nodes" or "delay" or "disconnect" or "show" or "keep-tunnel" or "shutdown" or "auto-region"
             => new(command),
         ["auto-region", var region] when region is "any" or "japan" or "us" => new("auto-region", region),
         ["routing-mode", var mode] when mode is "ikerRule" or "rules" or "global" or "direct" => new("routing-mode", mode),

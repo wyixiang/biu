@@ -38,13 +38,71 @@ internal sealed class CoreSession : IDisposable
     {
         Timeout = TimeSpan.FromSeconds(10)
     };
-    readonly KillOnCloseJob job = new();
+    readonly KillOnCloseJob job;
+    readonly CancellationTokenSource logReader = new();
     Process? process;
+    bool ownsCore = true;
     public int ProxyPort { get; private set; }
-    int probePort, reportPort;
+    int apiPort, probePort, reportPort;
     public string[]? LoadedIkerRules { get; private set; }
     volatile string logPolicy = "switching";
     public bool Active => process is { HasExited: false };
+
+    public CoreSession() => job = new();
+
+    CoreSession(HeldCore held)
+    {
+        job = KillOnCloseJob.Open(held.JobId);
+        ownsCore = false;
+        secret = held.Secret;
+        probePassword = held.ProbePassword;
+        reportPassword = held.ReportPassword;
+        ProxyPort = held.ProxyPort;
+        probePort = held.ProbePort;
+        reportPort = held.ReportPort;
+        LoadedIkerRules = held.LoadedIkerRules;
+        ConfigureApi(held.ApiPort);
+    }
+
+    void ConfigureApi(int port)
+    {
+        apiPort = port;
+        api.BaseAddress = new Uri($"http://127.0.0.1:{port}/");
+        api.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secret);
+    }
+
+    public HeldCore Snapshot()
+    {
+        var current = process ?? throw new TunnelException("原来的 Mihomo 进程已经退出。");
+        return new HeldCore(job.Id, current.Id, current.StartTime.ToUniversalTime().Ticks, ProxyPort, apiPort,
+            secret, probePort, probePassword, reportPort, reportPassword, LoadedIkerRules);
+    }
+
+    public static async Task<(CoreSession Session, string[] Nodes, string ActiveNode)> Resume(HeldCore held, string policy)
+    {
+        var candidate = new CoreSession(held) { logPolicy = policy };
+        try
+        {
+            candidate.process = held.OpenProcess(candidate.job);
+            using var group = await candidate.ReadTunnelGroup();
+            var selected = group.RootElement.GetProperty("now").GetString()
+                ?? throw new TunnelException("无法确认原连接的节点。");
+            return (candidate, NodeNames(group.RootElement), selected);
+        }
+        catch
+        {
+            candidate.Dispose();
+            throw;
+        }
+    }
+
+    public void AcceptHandoff()
+    {
+        ownsCore = true;
+        _ = MonitorRoutingLog(logReader.Token);
+    }
+
+    public void ReleaseToHelper() => ownsCore = false;
 
     public static async Task<SubscriptionProfile> Download(string raw)
     {
@@ -154,24 +212,13 @@ internal sealed class CoreSession : IDisposable
             await File.WriteAllTextAsync(path, Config(controller, Path.GetFileName(provider), tun, auxiliary));
             var launch = new ProcessStartInfo(Core)
             {
-                UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardOutput = true, RedirectStandardError = true,
-                StandardOutputEncoding = Encoding.UTF8
+                UseShellExecute = false, CreateNoWindow = true
             };
             launch.Environment["CLICOLOR_FORCE"] = "0";
             foreach (var arg in new[] { "-d", Home, "-f", path }) launch.ArgumentList.Add(arg);
             process = Process.Start(launch) ?? throw new TunnelException("无法运行 Mihomo。");
             job.Add(process);
-            var routingLog = auxiliary ? null : new RoutingLog();
-            process.OutputDataReceived += (_, args) =>
-            {
-                if (args.Data is { } line) routingLog?.Capture(line, logPolicy);
-            };
-            process.ErrorDataReceived += static (_, _) => { };
-            process.BeginOutputReadLine();
-            process.BeginErrorReadLine();
-            api.BaseAddress = new Uri($"http://127.0.0.1:{controller}/");
-            api.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secret);
+            ConfigureApi(controller);
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             while (!timeout.IsCancellationRequested)
             {
@@ -182,7 +229,9 @@ internal sealed class CoreSession : IDisposable
                     if (res.IsSuccessStatusCode)
                     {
                         using var json = JsonDocument.Parse(await res.Content.ReadAsStringAsync(timeout.Token));
-                        return NodeNames(json.RootElement);
+                        var nodes = NodeNames(json.RootElement);
+                        if (!auxiliary) _ = MonitorRoutingLog(logReader.Token);
+                        return nodes;
                     }
                 }
                 catch (HttpRequestException) { }
@@ -214,6 +263,40 @@ internal sealed class CoreSession : IDisposable
         using var response = await api.GetAsync($"proxies/{Group}");
         response.EnsureSuccessStatusCode();
         return JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+    }
+
+    async Task MonitorRoutingLog(CancellationToken token)
+    {
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false })
+        {
+            BaseAddress = api.BaseAddress,
+            Timeout = Timeout.InfiniteTimeSpan
+        };
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secret);
+        var log = new RoutingLog();
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                try
+                {
+                    using var response = await client.GetAsync("logs?level=info", HttpCompletionOption.ResponseHeadersRead, token);
+                    response.EnsureSuccessStatusCode();
+                    using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(token));
+                    while (await reader.ReadLineAsync(token) is { } line)
+                    {
+                        if (line.Length > 8192) continue;
+                        using var entry = JsonDocument.Parse(line);
+                        var type = entry.RootElement.GetProperty("type").GetString();
+                        if (entry.RootElement.GetProperty("payload").GetString() is { } payload)
+                            log.Capture(type, payload, logPolicy);
+                    }
+                }
+                catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException) { }
+                await Task.Delay(1000, token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     // The controller pauses traffic through the selector and drains probes before calling this.
@@ -516,8 +599,10 @@ internal sealed class CoreSession : IDisposable
 
     public void Dispose()
     {
+        logReader.Cancel();
+        logReader.Dispose();
         job.Dispose();
-        if (process is { HasExited: false })
+        if (ownsCore && process is { HasExited: false })
         {
             try { process.Kill(entireProcessTree: true); process.WaitForExit(2000); }
             catch (InvalidOperationException) { }

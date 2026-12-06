@@ -20,7 +20,7 @@ public partial class TaskbarBar : Window
     IntPtr handle;
     bool stopping;
 
-    internal TaskbarBar(TunnelController controller, Action showMain, Action quit)
+    internal TaskbarBar(TunnelController controller, Action showMain, Action keepTunnel, Action quit)
     {
         this.controller = controller;
         this.showMain = showMain;
@@ -34,18 +34,24 @@ public partial class TaskbarBar : Window
         AddItem(menu, "向右移动", () => MoveTo(offset + 32));
         AddItem(menu, "恢复默认位置", () => MoveTo(0));
         menu.Items.Add(new Separator());
-        AddItem(menu, "断开并退出", quit);
+        var keep = AddItem(menu, "保留连接并退出", keepTunnel);
+        var disconnect = AddItem(menu, "断开并退出", quit);
         ContextMenu = menu;
-        menu.Opened += (_, _) => ((MenuItem)menu.Items[^1]).IsEnabled = !controller.Busy;
+        menu.Opened += (_, _) =>
+        {
+            keep.IsEnabled = !controller.Busy && controller.State.Connected;
+            disconnect.IsEnabled = !controller.Busy;
+        };
         timer.Tick += (_, _) => Place();
         ApplyTheme();
     }
 
-    static void AddItem(ContextMenu menu, string text, Action action)
+    static MenuItem AddItem(ContextMenu menu, string text, Action action)
     {
         var item = new MenuItem { Header = text };
         item.Click += (_, _) => action();
         menu.Items.Add(item);
+        return item;
     }
 
     void MoveTo(int next)

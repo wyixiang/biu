@@ -11,9 +11,13 @@ namespace PersonalTunnel;
 
 internal sealed class KillOnCloseJob : IDisposable
 {
-    readonly SafeFileHandle handle = CreateJobObject(IntPtr.Zero, null);
+    readonly SafeFileHandle handle;
+    public Guid Id { get; }
+
     public KillOnCloseJob()
     {
+        Id = Guid.NewGuid();
+        handle = CreateJobObject(IntPtr.Zero, Name(Id));
         var details = new JobExtendedLimits();
         details.Basic.LimitFlags = 0x2000;
         if (handle.IsInvalid || !SetInformationJobObject(handle, 9, ref details, (uint)Marshal.SizeOf<JobExtendedLimits>()))
@@ -21,6 +25,31 @@ internal sealed class KillOnCloseJob : IDisposable
             handle.Dispose();
             throw new Win32Exception(Marshal.GetLastWin32Error());
         }
+    }
+
+    KillOnCloseJob(Guid id, SafeFileHandle handle)
+    {
+        Id = id;
+        this.handle = handle;
+    }
+
+    public static KillOnCloseJob Open(Guid id)
+    {
+        const uint query = 0x0004;
+        var handle = OpenJobObject(query, false, Name(id));
+        if (!handle.IsInvalid) return new KillOnCloseJob(id, handle);
+        int error = Marshal.GetLastWin32Error();
+        handle.Dispose();
+        throw new Win32Exception(error);
+    }
+
+    static string Name(Guid id) => $@"Local\PersonalTunnel.Core.{id:N}";
+
+    public bool Contains(Process process)
+    {
+        if (!IsProcessInJob(process.SafeHandle, handle, out bool member))
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        return member;
     }
 
     public void Add(Process process)
@@ -51,6 +80,10 @@ internal sealed class KillOnCloseJob : IDisposable
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     static extern SafeFileHandle CreateJobObject(IntPtr security, string? name);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle OpenJobObject(uint access, bool inherit, string name);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool IsProcessInJob(SafeProcessHandle process, SafeFileHandle job, out bool member);
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool SetInformationJobObject(SafeFileHandle job, int info, ref JobExtendedLimits value, uint length);
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -62,6 +95,8 @@ internal sealed class SystemProxy : IDisposable
     const string Key = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
     static string Recovery => Path.Combine(CoreSession.Home, "proxy-recovery.json");
     readonly ProxyState state;
+
+    SystemProxy(ProxyState state) => this.state = state;
 
     public SystemProxy(int port)
     {
@@ -83,11 +118,22 @@ internal sealed class SystemProxy : IDisposable
         }
     }
 
-    public static void Recover()
+    public static SystemProxy Resume(int port)
     {
-        if (!File.Exists(Recovery)) return;
-        var saved = JsonSerializer.Deserialize<ProxyState>(File.ReadAllText(Recovery));
-        if (saved is not null) Restore(saved);
+        var saved = ReadRecovery();
+        if (saved?.Applied != $"127.0.0.1:{port}")
+            throw new TunnelException("无法确认原连接的 Windows 代理设置。");
+        return new SystemProxy(saved);
+    }
+
+    static ProxyState? ReadRecovery() => File.Exists(Recovery)
+        ? JsonSerializer.Deserialize<ProxyState>(File.ReadAllText(Recovery)) : null;
+
+    public static void Recover(int? port = null)
+    {
+        var saved = ReadRecovery();
+        if (saved is not null && (port is null || saved.Applied == $"127.0.0.1:{port}"))
+            Restore(saved);
     }
 
     public void Dispose() => Restore(state);
@@ -142,7 +188,7 @@ internal static class SubscriptionStorage
 
     public static void Clear() => File.Delete(PathName);
 
-    static byte[] Protect(byte[] data, bool decrypt)
+    internal static byte[] Protect(byte[] data, bool decrypt)
     {
         var pin = GCHandle.Alloc(data, GCHandleType.Pinned);
         var input = new Blob { Length = data.Length, Data = pin.AddrOfPinnedObject() };

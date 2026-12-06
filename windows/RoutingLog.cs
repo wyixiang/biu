@@ -16,21 +16,21 @@ internal sealed partial class RoutingLog
     DateOnly day;
     long size;
 
-    // The log formatter and message fields come from the bundled Mihomo version.
-    [GeneratedRegex("""^time=\S+ level=info msg="\[(?<protocol>TCP|UDP)\] .+? --> (?<endpoint>\S+) match (?<rule>[A-Za-z]+)(?:\((?<value>[^)]{0,253})\))? using (?<route>DIRECT|Tunnel|REJECT)(?=[\["])""",
+    // These are the payloads from the bundled Mihomo's local log stream.
+    [GeneratedRegex("""^\[(?<protocol>TCP|UDP)\] .+? --> (?<endpoint>\S+) match (?<rule>[A-Za-z]+)(?:\((?<value>[^)]{0,253})\))? using (?<route>DIRECT|Tunnel|REJECT)(?=\[|$)""",
         RegexOptions.CultureInvariant)]
     private static partial Regex Success();
 
-    [GeneratedRegex("""^time=\S+ level=warn(?:ing)? msg="\[(?<protocol>TCP|UDP)\] dial (?<route>DIRECT|Tunnel|REJECT) \(match (?<rule>[A-Za-z]+)/(?<value>[^)]{0,253})\) .+? --> (?<endpoint>\S+) error:""",
+    [GeneratedRegex("""^\[(?<protocol>TCP|UDP)\] dial (?<route>DIRECT|Tunnel|REJECT) \(match (?<rule>[A-Za-z]+)(?:/(?<value>[^)]{0,253}))?\) .+? --> (?<endpoint>\S+) error:""",
         RegexOptions.CultureInvariant)]
     private static partial Regex Failure();
 
-    public void Capture(string line, string policy = "ikerRule")
+    public void Capture(string? type, string line, string policy)
     {
         if (line.Length > 8192) return;
-        var match = Success().Match(line);
-        bool failed = !match.Success;
-        if (failed) match = Failure().Match(line);
+        bool failed = type is "warn" or "warning";
+        if (!failed && type != "info") return;
+        var match = (failed ? Failure() : Success()).Match(line);
         if (!match.Success) return;
 
         var endpoint = match.Groups["endpoint"].Value;

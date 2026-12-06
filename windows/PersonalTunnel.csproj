@@ -3,6 +3,7 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWPF>true</UseWPF>
+    <StartupObject>PersonalTunnel.Startup</StartupObject>
     <ApplicationIcon>Assets/PersonalTunnel.ico</ApplicationIcon>
     <Product>biu</Product>
     <AssemblyTitle>biu</AssemblyTitle>

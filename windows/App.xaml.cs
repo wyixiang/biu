@@ -22,7 +22,8 @@ public partial class App : Application
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
-        bool elevatedRestart = e.Args.Contains("--tun");
+        bool useTun = e.Args.Contains("--tun");
+        bool elevatedRestart = useTun || e.Args.Contains("--resume-tunnel");
         bool background = e.Args.Contains("--background");
         try { ownsInstance = instance.WaitOne(elevatedRestart ? 3000 : 0); }
         catch (AbandonedMutexException) { ownsInstance = true; }
@@ -35,19 +36,30 @@ public partial class App : Application
 
         try
         {
-            controller = new TunnelController();
+            bool administrator = TunnelController.IsAdministrator();
+            using var handoff = TunnelHandoff.OpenPending(canResumeTun: administrator);
+            if (handoff?.Tunnel.Mode == "tun" && !administrator)
+            {
+                if (!background && RestartElevated("--resume-tunnel")) return;
+                if (!background) MessageBox.Show("TUN 连接仍在后台运行。请以管理员身份打开 biu 接回连接。", "biu");
+                Shutdown(1);
+                return;
+            }
+            controller = new TunnelController(manageProxy: handoff is null);
+            if (handoff is not null) await controller.PrepareResume(handoff.Tunnel);
             var pipe = CommandProtocol.CreateServer(first: true);
             watchdog = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
             watchdog.Tick += (_, _) => controller.CheckCore();
+            if (!background) ShowWindow(useTun);
+            bar = new TaskbarBar(controller, () => ShowWindow(), RequestKeepTunnel, RequestQuit);
+            bar.Start();
+            if (handoff is not null) controller.CompleteResume(handoff);
             watchdog.Start();
             _ = Task.Run(() => Serve(pipe, stopping.Token));
-            if (!background) ShowWindow(elevatedRestart);
-            bar = new TaskbarBar(controller, () => ShowWindow(), RequestQuit);
-            bar.Start();
         }
         catch (Exception)
         {
-            if (!background) MessageBox.Show("无法启动 biu 控制接口。", "biu");
+            if (!background) MessageBox.Show("无法启动 biu 或接回后台连接。请打开原版本重试。", "biu");
             Shutdown(1);
         }
     }
@@ -83,13 +95,20 @@ public partial class App : Application
         Shutdown();
     }
 
-    internal bool RestartElevated()
+    async void RequestKeepTunnel()
+    {
+        var result = await Execute(new("keep-tunnel"));
+        if (result.Ok) Shutdown();
+        else MessageBox.Show(result.Message, "biu");
+    }
+
+    internal bool RestartElevated(string arguments = "--tun")
     {
         try
         {
             using var process = Process.Start(new ProcessStartInfo(Environment.ProcessPath!)
             {
-                UseShellExecute = true, Verb = "runas", Arguments = "--tun"
+                UseShellExecute = true, Verb = "runas", Arguments = arguments
             });
             if (process is null) return false;
             exiting = true;
@@ -120,6 +139,10 @@ public partial class App : Application
                 if (!result.Ok) return result;
                 exiting = true;
                 return result with { Message = "已断开，正在退出 biu。" };
+            case "keep-tunnel":
+                var preserved = await controller!.KeepTunnel();
+                if (preserved.Ok) exiting = true;
+                return preserved;
             default:
                 return await controller!.Execute(request);
         }
@@ -156,7 +179,7 @@ public partial class App : Application
                 if (request is null) return;
 
                 var result = await Dispatcher.InvokeAsync(() => Execute(request)).Task.Unwrap();
-                exit = request.Command == "shutdown" && result.Ok;
+                exit = request.Command is "shutdown" or "keep-tunnel" && result.Ok;
                 using var replyTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                 replyTimeout.CancelAfter(TimeSpan.FromSeconds(5));
                 await CommandProtocol.Write(pipe, result, replyTimeout.Token);
