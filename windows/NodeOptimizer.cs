@@ -7,7 +7,8 @@ using System.Text.RegularExpressions;
 
 namespace PersonalTunnel;
 
-internal sealed record NodeDecision(string? SwitchTo, TimeSpan NextCheck);
+internal sealed record NodeDecision(string? SwitchTo, TimeSpan NextCheck, string Reason = "keep_current");
+internal readonly record struct TransferProbe(bool Passed, string? Failure = null, int? HttpStatus = null);
 
 internal sealed partial class NodeOptimizer
 {
@@ -154,25 +155,25 @@ internal sealed partial class NodeOptimizer
         bool needsRecovery = failedPath is not null && !eligible.Any(x => x.Name == failedPath);
         if (eligible.Length == 0)
         {
-            if (needsRecovery) return new(null, FailureInterval);
+            if (needsRecovery) return new(null, FailureInterval, "no_verified_replacement");
             if (active == CoreSession.Blocked || incumbent is { LatencyMs: null })
             {
                 var reachable = samples.Where(x => Matches(x.Name) && x.LatencyMs is > 0)
                     .OrderBy(x => x.LatencyMs).ThenBy(x => x.Name, StringComparer.Ordinal).FirstOrDefault();
                 if (reachable is not null)
                     return active == CoreSession.Blocked || ++outages >= 2
-                        ? new(reachable.Name, normalInterval) : new(null, FailureInterval);
-                if (active == CoreSession.Blocked) return new(null, FailureInterval);
+                        ? new(reachable.Name, normalInterval, "latency_fallback") : new(null, FailureInterval, "confirm_latency_failure");
+                if (active == CoreSession.Blocked) return new(null, FailureInterval, "region_unavailable");
             }
-            if (Region != "any" && !Matches(active)) return new(CoreSession.Blocked, FailureInterval);
+            if (Region != "any" && !Matches(active)) return new(CoreSession.Blocked, FailureInterval, "region_unavailable");
             if (active == CoreSession.Automatic || incumbent is null || incumbent.LatencyMs is > 0)
             {
                 outages = misses = 0;
                 return new(null, normalInterval);
             }
-            if (++outages < 2) return new(null, FailureInterval);
-            return Region == "any" ? new(CoreSession.Automatic, normalInterval)
-                : new(CoreSession.Blocked, FailureInterval);
+            if (++outages < 2) return new(null, FailureInterval, "confirm_latency_failure");
+            return Region == "any" ? new(CoreSession.Automatic, normalInterval, "automatic_fallback")
+                : new(CoreSession.Blocked, FailureInterval, "region_unavailable");
         }
 
         double fastest = eligible.Max(x => x.DownloadMbps!.Value);
@@ -182,18 +183,18 @@ internal sealed partial class NodeOptimizer
             .OrderByDescending(x => x.Score).ThenBy(x => x.Measurement.LatencyMs)
             .ThenBy(x => x.Measurement.Name, StringComparer.Ordinal).ToArray();
         var leader = ranking[0];
-        if (needsRecovery) return new(leader.Measurement.Name, normalInterval);
-        if (awaitingFirstMeasurement || !Matches(active)) return new(leader.Measurement.Name, normalInterval);
+        if (needsRecovery) return new(leader.Measurement.Name, normalInterval, "active_transfer_failed");
+        if (awaitingFirstMeasurement || !Matches(active)) return new(leader.Measurement.Name, normalInterval, "initial_selection");
 
         if (warning is { } confirmed)
         {
             var untilConfirmation = confirmed.Since + FailureInterval - now;
-            return untilConfirmation <= TimeSpan.Zero ? new(confirmed.Better, normalInterval)
-                : new(null, untilConfirmation);
+            return untilConfirmation <= TimeSpan.Zero ? new(confirmed.Better, normalInterval, "performance_degraded")
+                : new(null, untilConfirmation, "confirm_performance_drop");
         }
         if (incumbent is not null && incumbent.LatencyMs is null)
-            return ++outages >= 2 ? new(leader.Measurement.Name, normalInterval)
-                : new(null, FailureInterval);
+            return ++outages >= 2 ? new(leader.Measurement.Name, normalInterval, "active_latency_failed")
+                : new(null, FailureInterval, "confirm_latency_failure");
 
         outages = 0;
         int rank = Array.FindIndex(ranking, x => x.Measurement.Name == active);
@@ -216,8 +217,8 @@ internal sealed partial class NodeOptimizer
             misses = 0;
         }
         return ++misses >= 3 && now - lastSwitch >= MinimumDwell
-            ? new(leader.Measurement.Name, normalInterval)
-            : new(null, normalInterval);
+            ? new(leader.Measurement.Name, normalInterval, "performance_leader")
+            : new(null, normalInterval, "pending_performance_leader");
     }
 
     internal static string[] SpeedCandidates(IEnumerable<(string Name, int LatencyMs)> reachable, string? active)
@@ -283,20 +284,31 @@ internal sealed partial class NodeOptimizer
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { return null; }
     }
 
-    internal static async Task<bool> CanTransfer(CoreSession core, string node, CancellationToken cancellation)
+    internal static async Task<TransferProbe> ProbeTransfer(CoreSession core, string node, CancellationToken cancellation)
     {
         try
         {
             await core.SelectProbe(node, cancellation);
-            return await DownloadSpeed(core.ProbeProxy(), cancellation, sampleBytes: 4096, timeoutMs: 5000) is > 0;
         }
-        catch (HttpRequestException) { return false; }
-        catch (IOException) { return false; }
-        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { return false; }
+        catch (HttpRequestException ex) { return new(false, "probe_selector_http", (int?)ex.StatusCode); }
+        catch (IOException) { return new(false, "probe_selector_io"); }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { return new(false, "probe_selector_timeout"); }
+
+        try
+        {
+            var sample = await DownloadSample(core.ProbeProxy(), cancellation, sampleBytes: 4096, timeoutMs: 5000);
+            return sample.Speed is > 0 ? new(true) : new(false, sample.Failure, sample.HttpStatus);
+        }
+        catch (HttpRequestException ex) { return new(false, ex.HttpRequestError.ToString(), (int?)ex.StatusCode); }
+        catch (IOException) { return new(false, "read_error"); }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { return new(false, "timeout"); }
     }
 
-    internal static async Task<double?> DownloadSpeed(WebProxy proxy, CancellationToken cancellation,
-        int sampleBytes = SampleBytes, int timeoutMs = 8000)
+    internal static async Task<double?> DownloadSpeed(WebProxy proxy, CancellationToken cancellation) =>
+        (await DownloadSample(proxy, cancellation, SampleBytes, timeoutMs: 8000)).Speed;
+
+    static async Task<(double? Speed, string? Failure, int? HttpStatus)> DownloadSample(WebProxy proxy,
+        CancellationToken cancellation, int sampleBytes, int timeoutMs)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         timeout.CancelAfter(TimeSpan.FromMilliseconds(timeoutMs));
@@ -306,7 +318,7 @@ internal sealed partial class NodeOptimizer
         });
         using var response = await client.GetAsync($"https://speed.cloudflare.com/__down?bytes={sampleBytes}",
             HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-        if (response.StatusCode != HttpStatusCode.OK) return null;
+        if (response.StatusCode != HttpStatusCode.OK) return (null, "http_status", (int)response.StatusCode);
 
         var clock = Stopwatch.StartNew();
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
@@ -315,10 +327,10 @@ internal sealed partial class NodeOptimizer
         while (remaining > 0)
         {
             int read = await stream.ReadAsync(buffer.AsMemory(0, Math.Min(remaining, buffer.Length)), timeout.Token);
-            if (read == 0) return null;
+            if (read == 0) return (null, "response_incomplete", (int)response.StatusCode);
             remaining -= read;
         }
-        return Math.Round(sampleBytes * 8 / Math.Max(clock.Elapsed.TotalSeconds, .001) / 1_000_000, 2);
+        return (Math.Round(sampleBytes * 8 / Math.Max(clock.Elapsed.TotalSeconds, .001) / 1_000_000, 2), null, null);
     }
 
     static string? ReadSetting(string path)

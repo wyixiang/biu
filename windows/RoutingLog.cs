@@ -11,10 +11,15 @@ internal sealed partial class RoutingLog
     const int MaxDailyBytes = 8 * 1024 * 1024;
     const int RetainedDays = 14;
     public static string DirectoryPath => Path.Combine(CoreSession.Home, "logs");
+    readonly string directory;
     readonly HashSet<RouteEvent> seen = [];
     long bucket = -1;
     DateOnly day;
     long size;
+
+    public RoutingLog() : this(DirectoryPath) { }
+
+    internal RoutingLog(string directory) => this.directory = directory;
 
     // These are the payloads from the bundled Mihomo's local log stream.
     [GeneratedRegex("""^\[(?<protocol>TCP|UDP)\] .+? --> (?<endpoint>\S+) match (?<rule>[A-Za-z]+)(?:\((?<value>[^)]{0,253})\))? using (?<route>DIRECT|Tunnel|REJECT)(?=\[|$)""",
@@ -44,7 +49,8 @@ internal sealed partial class RoutingLog
         var route = match.Groups["route"].Value;
         var record = new RouteEvent(host, match.Groups["protocol"].Value,
             route == CoreSession.Group ? "PROXY" : route, match.Groups["rule"].Value,
-            match.Groups["value"].Value, failed ? "failed" : "connected", policy);
+            match.Groups["value"].Value, failed ? "failed" : "connected", policy,
+            failed ? ClassifyFailure(line.AsSpan(match.Length)) : null);
         var now = DateTimeOffset.Now;
         long window = now.ToUnixTimeSeconds() / 30;
         if (bucket != window) { seen.Clear(); bucket = window; }
@@ -53,19 +59,20 @@ internal sealed partial class RoutingLog
         try
         {
             var today = DateOnly.FromDateTime(now.DateTime);
-            var file = Path.Combine(DirectoryPath, $"routing-{today:yyyy-MM-dd}.jsonl");
+            var file = Path.Combine(directory, $"routing-{today:yyyy-MM-dd}.jsonl");
             if (day != today)
             {
-                Directory.CreateDirectory(DirectoryPath);
+                Directory.CreateDirectory(directory);
                 size = File.Exists(file) ? new FileInfo(file).Length : 0;
-                Prune(today);
+                Prune(directory, "routing-", today);
                 day = today;
             }
             if (size >= MaxDailyBytes) return;
             var json = JsonSerializer.Serialize(new
             {
                 time = now,
-                record.Target, record.Protocol, record.Route, record.Rule, record.Value, record.Outcome, record.Policy
+                record.Target, record.Protocol, record.Route, record.Rule, record.Value, record.Outcome, record.Policy,
+                record.ErrorCategory
             }, CommandProtocol.Json);
             File.AppendAllText(file, json + "\n");
             size += System.Text.Encoding.UTF8.GetByteCount(json) + 1;
@@ -73,16 +80,34 @@ internal sealed partial class RoutingLog
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
-    static void Prune(DateOnly today)
+    static string ClassifyFailure(ReadOnlySpan<char> error)
     {
-        foreach (var file in Directory.EnumerateFiles(DirectoryPath, "routing-*.jsonl"))
+        var comparison = StringComparison.OrdinalIgnoreCase;
+        if (error.Contains("no such host", comparison) || error.Contains("resolve", comparison) ||
+            error.Contains("dns", comparison) || error.Contains("lookup", comparison)) return "dns";
+        if (error.Contains("x509", comparison) || error.Contains("certificate", comparison) ||
+            error.Contains("tls", comparison) || error.Contains("ssl", comparison)) return "tls";
+        if (error.Contains("timeout", comparison) || error.Contains("timed out", comparison) ||
+            error.Contains("deadline exceeded", comparison)) return "timeout";
+        if (error.Contains("refused", comparison)) return "connection_refused";
+        if (error.Contains("reset", comparison) || error.Contains("forcibly closed", comparison)) return "connection_reset";
+        if (error.Contains("unreachable", comparison) || error.Contains("no route", comparison)) return "unreachable";
+        if (error.Contains("authentication", comparison)) return "authentication";
+        if (error.Contains("eof", comparison) || error.Contains("broken pipe", comparison)) return "connection_closed";
+        return "unknown";
+    }
+
+    internal static void Prune(string directory, string prefix, DateOnly today)
+    {
+        foreach (var file in Directory.EnumerateFiles(directory, prefix + "*.jsonl"))
         {
-            var date = Path.GetFileNameWithoutExtension(file).AsSpan("routing-".Length);
+            var date = Path.GetFileNameWithoutExtension(file).AsSpan(prefix.Length);
             if (DateOnly.TryParseExact(date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var old) &&
                 old <= today.AddDays(-RetainedDays))
                 File.Delete(file);
         }
     }
 
-    sealed record RouteEvent(string Target, string Protocol, string Route, string Rule, string Value, string Outcome, string Policy);
+    sealed record RouteEvent(string Target, string Protocol, string Route, string Rule, string Value, string Outcome,
+        string Policy, string? ErrorCategory);
 }

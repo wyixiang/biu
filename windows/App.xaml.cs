@@ -34,31 +34,48 @@ public partial class App : Application
             return;
         }
 
+        string stage = "open_pending_handoff";
+        Guid? handoffId = null;
         try
         {
             bool administrator = TunnelController.IsAdministrator();
             using var handoff = TunnelHandoff.OpenPending(canResumeTun: administrator);
+            handoffId = handoff?.Tunnel.Id;
             if (handoff?.Tunnel.Mode == "tun" && !administrator)
             {
+                TunnelDiagnostics.Local.Write("handoff_requires_elevation", new { handoffId, background });
                 if (!background && RestartElevated("--resume-tunnel")) return;
                 if (!background) MessageBox.Show("TUN 连接仍在后台运行。请以管理员身份打开 biu 接回连接。", "biu");
                 Shutdown(1);
                 return;
             }
+
+            stage = "prepare_controller";
             controller = new TunnelController(manageProxy: handoff is null);
-            if (handoff is not null) await controller.PrepareResume(handoff.Tunnel);
+            if (handoff is not null)
+            {
+                stage = "verify_existing_tunnel";
+                await controller.PrepareResume(handoff.Tunnel);
+            }
+            stage = "start_interface";
             var pipe = CommandProtocol.CreateServer(first: true);
             watchdog = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
             watchdog.Tick += (_, _) => controller.CheckCore();
             if (!background) ShowWindow(useTun);
             bar = new TaskbarBar(controller, () => ShowWindow(), RequestKeepTunnel, RequestQuit);
             bar.Start();
-            if (handoff is not null) controller.CompleteResume(handoff);
+            if (handoff is not null)
+            {
+                stage = "complete_handoff";
+                controller.CompleteResume(handoff);
+            }
+            stage = "start_services";
             watchdog.Start();
             _ = Task.Run(() => Serve(pipe, stopping.Token));
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            TunnelDiagnostics.Local.Write("startup_failed", new { handoffId, stage, background, errorType = ex.GetType().Name });
             if (!background) MessageBox.Show("无法启动 biu 或接回后台连接。请打开原版本重试。", "biu");
             Shutdown(1);
         }
