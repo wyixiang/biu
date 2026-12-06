@@ -7,12 +7,13 @@ namespace PersonalTunnel;
 internal static class TaskbarPlacement
 {
     private readonly record struct Span(int Left, int Right);
+    private sealed record ButtonRead(IntPtr Taskbar, Bounds Bounds, long StartedAt, Task<Span[]?> Pending);
     private static readonly string[] WidgetTitles = ["AI 用量 · 任务栏", "Codex 任务栏额度", "外设电量"];
     private static readonly IntPtr Topmost = new(-1);
     private static readonly IntPtr PerMonitorV2 = new(-4);
 
     // Position is called on the UI dispatcher. Explorer's cross-process UIA calls run on an MTA.
-    private static Task<Span[]?>? reading;
+    private static ButtonRead? reading, slowReading;
     private static IntPtr sampledTaskbar;
     private static Bounds sampledBounds;
     private static long startedAt, capturedAt;
@@ -52,8 +53,9 @@ internal static class TaskbarPlacement
             if (secondary != IntPtr.Zero) taskbar = secondary;
         }
         var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+        var taskbarMonitor = MonitorFromWindow(taskbar, 2);
         if (!IsVisible(taskbar) || !GetWindowRect(taskbar, out var bar) ||
-            !GetMonitorInfo(MonitorFromWindow(taskbar, 2), ref info) || Fullscreen(window, info.Screen)) return false;
+            !GetMonitorInfo(taskbarMonitor, ref info) || Fullscreen(window, taskbarMonitor, info.Screen)) return false;
         if (bar.Width <= bar.Height || bar.Top < info.Screen.Top || bar.Bottom > info.Screen.Bottom) return false;
 
         double scale = Math.Max(96u, GetDpiForWindow(taskbar)) / 96.0;
@@ -116,21 +118,44 @@ internal static class TaskbarPlacement
             sampledTaskbar = taskbar;
             sampledBounds = bounds;
             cachedButtons = null;
+        }
+
+        if (slowReading is { Pending.IsCompleted: true } completedSlowRead)
+        {
+            SaveButtons(completedSlowRead);
+            slowReading = null;
+        }
+        if (reading is { Pending.IsCompleted: true } completedRead)
+        {
+            SaveButtons(completedRead);
             reading = null;
         }
-        if (reading is { IsCompleted: true })
+
+        // An outstanding UIA call can survive a full-screen transition. Retry without waiting for it,
+        // keeping at most one slow call in flight alongside the current read.
+        if (reading is { } active && slowReading is null &&
+            (active.Taskbar != taskbar || !active.Bounds.Equals(bounds) || now - active.StartedAt >= 3500))
         {
-            cachedButtons = reading.IsCompletedSuccessfully ? reading.Result : null;
-            _ = reading.Exception;
-            capturedAt = startedAt;
+            slowReading = active;
             reading = null;
         }
         if (reading is null && (changed || now - startedAt >= 2000))
         {
             startedAt = now;
-            reading = Task.Run(() => ReadButtons(taskbar, bounds));
+            reading = new(taskbar, bounds, now, Task.Run(() => ReadButtons(taskbar, bounds)));
         }
         return now - capturedAt <= 7000 ? cachedButtons : null;
+    }
+
+    private static void SaveButtons(ButtonRead read)
+    {
+        if (read.Pending.IsCompletedSuccessfully && read.Pending.Result is { } buttons &&
+            read.Taskbar == sampledTaskbar && read.Bounds.Equals(sampledBounds) && read.StartedAt >= capturedAt)
+        {
+            cachedButtons = buttons;
+            capturedAt = read.StartedAt;
+        }
+        _ = read.Pending.Exception;
     }
 
     private static Span[]? ReadButtons(IntPtr taskbar, Bounds bounds)
@@ -169,15 +194,49 @@ internal static class TaskbarPlacement
         handle != IntPtr.Zero && IsWindowVisible(handle) &&
         (DwmGetWindowAttribute(handle, 14, out uint cloaked, sizeof(uint)) != 0 || cloaked == 0);
 
-    private static bool Fullscreen(IntPtr window, Bounds screen)
+    private static bool Fullscreen(IntPtr widget, IntPtr monitor, Bounds screen)
     {
-        var front = GetForegroundWindow();
-        if (front == IntPtr.Zero || front == window || !IsVisible(front) || !GetWindowRect(front, out var bounds) ||
-            bounds.Left > screen.Left || bounds.Top > screen.Top || bounds.Right < screen.Right || bounds.Bottom < screen.Bottom)
-            return false;
+        const int exclusiveDirect3D = 3;
+        if (MonitorFromWindow(GetForegroundWindow(), 0) == monitor &&
+            SHQueryUserNotificationState(out int state) == 0 && state == exclusiveDirect3D) return true;
+
+        bool fullscreen = false;
+        EnumWindows((candidate, _) =>
+        {
+            if (candidate == widget || IsIconic(candidate) || !IsVisible(candidate) ||
+                !GetVisibleBounds(candidate, out var bounds) || !bounds.Intersects(screen) || IsShellWindow(candidate))
+                return true;
+
+            const int extendedStyle = -20, style = -16;
+            const int toolWindow = 0x80, noActivate = 0x08000000, caption = 0x00C00000;
+            if ((GetWindowLong(candidate, extendedStyle) & (toolWindow | noActivate)) != 0) return true;
+
+            bool maximizedWithCaption = IsZoomed(candidate) && (GetWindowLong(candidate, style) & caption) == caption;
+            if (bounds.CoversScreen(screen) && !maximizedWithCaption)
+            {
+                fullscreen = true;
+                return false;
+            }
+
+            // Small owned popups can sit above the full-screen window, and another monitor can have focus.
+            const uint owner = 4;
+            return GetWindow(candidate, owner) != IntPtr.Zero || MonitorFromWindow(candidate, 0) != monitor;
+        }, IntPtr.Zero);
+        return fullscreen;
+    }
+
+    private static bool GetVisibleBounds(IntPtr window, out Bounds bounds)
+    {
+        const int extendedFrameBounds = 9;
+        return (DwmGetWindowAttribute(window, extendedFrameBounds, out bounds, Marshal.SizeOf<Bounds>()) == 0 &&
+            bounds.Width > 0 && bounds.Height > 0) || GetWindowRect(window, out bounds);
+    }
+
+    private static bool IsShellWindow(IntPtr window)
+    {
         var name = new StringBuilder(128);
-        GetClassName(front, name, name.Capacity);
-        return name.ToString() is not ("Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd");
+        GetClassName(window, name, name.Capacity);
+        return name.ToString() is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd";
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -188,6 +247,13 @@ internal static class TaskbarPlacement
         public readonly int Height => Bottom - Top;
         public readonly bool Intersects(Bounds other) =>
             Left < other.Right && Right > other.Left && Top < other.Bottom && Bottom > other.Top;
+
+        public readonly bool CoversScreen(Bounds screen)
+        {
+            const int tolerance = 2;
+            return Left <= screen.Left + tolerance && Top <= screen.Top + tolerance &&
+                Right >= screen.Right - tolerance && Bottom >= screen.Bottom - tolerance;
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -197,6 +263,8 @@ internal static class TaskbarPlacement
         public Bounds Screen, Work;
         public uint Flags;
     }
+
+    private delegate bool EnumWindowProc(IntPtr window, IntPtr state);
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr FindWindow(string? className, string? title);
@@ -209,7 +277,14 @@ internal static class TaskbarPlacement
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowProc callback, IntPtr state);
+    [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
+    [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr window);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] private static extern int GetWindowLong(IntPtr window, int index);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, StringBuilder name, int count);
     [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out uint value, int bytes);
+    [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out Bounds value, int bytes);
+    [DllImport("shell32.dll")] private static extern int SHQueryUserNotificationState(out int state);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
 }

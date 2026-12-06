@@ -14,7 +14,7 @@ public partial class TaskbarBar : Window
 {
     readonly TunnelController controller;
     readonly Action showMain;
-    readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(2) };
+    readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(500) };
     static readonly string OffsetPath = Path.Combine(CoreSession.Home, "taskbar-offset.txt");
     int offset;
     IntPtr handle;
@@ -145,7 +145,7 @@ public partial class TaskbarBar : Window
             if (!IsVisible)
             {
                 Show();
-                TaskbarPlacement.Position(handle, Width, Height, offset);
+                if (!TaskbarPlacement.Position(handle, Width, Height, offset)) Hide();
             }
         }
         else if (IsVisible) Hide();
