@@ -119,12 +119,13 @@ Windows 工程已通过编译，Android APK 已编译并签名。
 
 ## 源码构建
 
-发行包内的源码位于 `Source`。从 Git 仓库构建时，在仓库根目录运行下方命令。需要 .NET 10 SDK。把官方内核放到发布目录并命名为 `mihomo.exe`。可在发布目录预置 MetaCubeX 的 `GeoIP.dat` 和 `GeoSite.dat`，供首次连接时复制到应用数据目录。
+发行包内的源码位于 `Source`。Windows 构建需要 .NET 10 SDK。在源码根目录运行下方命令，每次会在 `out/windows-updates` 下生成一个独立版本。构建时可以关闭 biu 主窗口，让当前隧道继续在后台运行。
 
 ```powershell
-dotnet publish .\windows\PersonalTunnel.csproj -c Release -r win-x64 --self-contained true -o .\out\windows
-dotnet publish .\windows\cli\PersonalTunnel.Cli.csproj -c Release -r win-x64 --self-contained true -o .\out\windows
+.\windows\build-update.ps1
 ```
+
+脚本默认从 `out/windows` 读取 `mihomo.exe` 以及已有的 `GeoIP.dat` 和 `GeoSite.dat`。首次构建或更换内核时，用 `-RuntimeDirectory` 指向存放这些文件的目录。发布给未安装 .NET 10 Desktop Runtime 的机器时，加上 `-SelfContained`。
 
 Android 使用 JDK 17 或更新版本、Android SDK Platform 34、Build Tools 34.0.0、D8 8.4.22、JNA 5.18.1 AAR、Mihomo ARM64 和 MetaCubeX 的两份 Geo 数据。日常自用可用脚本生成的本地调试签名。后续更新需要保留同一个密钥。
 
