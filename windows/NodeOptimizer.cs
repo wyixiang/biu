@@ -142,7 +142,8 @@ internal sealed partial class NodeOptimizer
         return severe;
     }
 
-    public NodeDecision Evaluate(NodeMeasurement[] samples, string active, DateTimeOffset now, NodeCheckSettings? settings = null)
+    public NodeDecision Evaluate(NodeMeasurement[] samples, string active, DateTimeOffset now,
+        NodeCheckSettings? settings = null, string? failedPath = null)
     {
         var round = settings ?? NodeCheckSettings.Load();
         SetHealthCriteria(round);
@@ -150,8 +151,10 @@ internal sealed partial class NodeOptimizer
         var incumbent = samples.FirstOrDefault(x => x.Name == active);
         var warning = TrackSevere(samples, active, now);
         var eligible = samples.Where(x => Matches(x.Name) && x.LatencyMs is > 0 && x.DownloadMbps is > 0).ToArray();
+        bool needsRecovery = failedPath is not null && !eligible.Any(x => x.Name == failedPath);
         if (eligible.Length == 0)
         {
+            if (needsRecovery) return new(null, FailureInterval);
             if (active == CoreSession.Blocked || incumbent is { LatencyMs: null })
             {
                 var reachable = samples.Where(x => Matches(x.Name) && x.LatencyMs is > 0)
@@ -168,7 +171,8 @@ internal sealed partial class NodeOptimizer
                 return new(null, normalInterval);
             }
             if (++outages < 2) return new(null, FailureInterval);
-            return Region == "any" ? new(CoreSession.Automatic, normalInterval) : new(CoreSession.Blocked, FailureInterval);
+            return Region == "any" ? new(CoreSession.Automatic, normalInterval)
+                : new(CoreSession.Blocked, FailureInterval);
         }
 
         double fastest = eligible.Max(x => x.DownloadMbps!.Value);
@@ -178,15 +182,18 @@ internal sealed partial class NodeOptimizer
             .OrderByDescending(x => x.Score).ThenBy(x => x.Measurement.LatencyMs)
             .ThenBy(x => x.Measurement.Name, StringComparer.Ordinal).ToArray();
         var leader = ranking[0];
+        if (needsRecovery) return new(leader.Measurement.Name, normalInterval);
         if (awaitingFirstMeasurement || !Matches(active)) return new(leader.Measurement.Name, normalInterval);
 
         if (warning is { } confirmed)
         {
             var untilConfirmation = confirmed.Since + FailureInterval - now;
-            return untilConfirmation <= TimeSpan.Zero ? new(confirmed.Better, normalInterval) : new(null, untilConfirmation);
+            return untilConfirmation <= TimeSpan.Zero ? new(confirmed.Better, normalInterval)
+                : new(null, untilConfirmation);
         }
         if (incumbent is not null && incumbent.LatencyMs is null)
-            return ++outages >= 2 ? new(leader.Measurement.Name, normalInterval) : new(null, FailureInterval);
+            return ++outages >= 2 ? new(leader.Measurement.Name, normalInterval)
+                : new(null, FailureInterval);
 
         outages = 0;
         int rank = Array.FindIndex(ranking, x => x.Measurement.Name == active);
@@ -276,29 +283,42 @@ internal sealed partial class NodeOptimizer
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { return null; }
     }
 
-    internal static async Task<double?> DownloadSpeed(WebProxy proxy, CancellationToken cancellation)
+    internal static async Task<bool> CanTransfer(CoreSession core, string node, CancellationToken cancellation)
+    {
+        try
+        {
+            await core.SelectProbe(node, cancellation);
+            return await DownloadSpeed(core.ProbeProxy(), cancellation, sampleBytes: 4096, timeoutMs: 5000) is > 0;
+        }
+        catch (HttpRequestException) { return false; }
+        catch (IOException) { return false; }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { return false; }
+    }
+
+    internal static async Task<double?> DownloadSpeed(WebProxy proxy, CancellationToken cancellation,
+        int sampleBytes = SampleBytes, int timeoutMs = 8000)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
-        timeout.CancelAfter(TimeSpan.FromSeconds(8));
+        timeout.CancelAfter(TimeSpan.FromMilliseconds(timeoutMs));
         using var client = new HttpClient(new HttpClientHandler
         {
             Proxy = proxy, UseProxy = true, AllowAutoRedirect = false
         });
-        using var response = await client.GetAsync($"https://speed.cloudflare.com/__down?bytes={SampleBytes}",
+        using var response = await client.GetAsync($"https://speed.cloudflare.com/__down?bytes={sampleBytes}",
             HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         if (response.StatusCode != HttpStatusCode.OK) return null;
 
         var clock = Stopwatch.StartNew();
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
         var buffer = new byte[16 * 1024];
-        int remaining = SampleBytes;
+        int remaining = sampleBytes;
         while (remaining > 0)
         {
             int read = await stream.ReadAsync(buffer.AsMemory(0, Math.Min(remaining, buffer.Length)), timeout.Token);
             if (read == 0) return null;
             remaining -= read;
         }
-        return Math.Round(SampleBytes * 8 / Math.Max(clock.Elapsed.TotalSeconds, .001) / 1_000_000, 2);
+        return Math.Round(sampleBytes * 8 / Math.Max(clock.Elapsed.TotalSeconds, .001) / 1_000_000, 2);
     }
 
     static string? ReadSetting(string path)

@@ -7,6 +7,7 @@ namespace PersonalTunnel;
 internal sealed class TunnelController : IDisposable
 {
     static readonly TimeSpan SubscriptionRecoveryInterval = TimeSpan.FromMinutes(3);
+    static readonly TimeSpan ActivePathCheckInterval = TimeSpan.FromSeconds(30);
     CoreSession? session;
     SystemProxy? systemProxy;
     bool manageProxy;
@@ -25,6 +26,7 @@ internal sealed class TunnelController : IDisposable
     DateTimeOffset nextMemberRead;
     bool readingMember;
     DateTimeOffset nextNodeCheck;
+    DateTimeOffset nextPathCheck;
     DateTimeOffset? lastNodeCheck;
     NodeMeasurement[] nodeQuality = [];
     string[] nodes = [];
@@ -114,6 +116,7 @@ internal sealed class TunnelController : IDisposable
         routingMode = held.RoutingMode;
         activeSubscription = Quota.SourceId(Subscription) == held.SubscriptionId ? Subscription : null;
         nextNodeCheck = DateTimeOffset.Now.AddMinutes(1);
+        nextPathCheck = DateTimeOffset.Now + ActivePathCheckInterval;
         Message = ConnectedMessage();
     }
 
@@ -326,6 +329,7 @@ internal sealed class TunnelController : IDisposable
             activeNode = actual;
             _ = MonitorTraffic(candidate);
             nextNodeCheck = DateTimeOffset.Now.AddSeconds(3);
+            nextPathCheck = DateTimeOffset.Now + ActivePathCheckInterval;
             return Result(true, ConnectedMessage());
         }
         catch
@@ -525,19 +529,23 @@ internal sealed class TunnelController : IDisposable
             catch { Message = "内核已退出，无法恢复 Windows 代理设置。"; }
             Changed?.Invoke();
         }
-        if (CanRefreshActiveSubscription && !awaitingSubscriptionRecovery && session is { Active: true } && !latencyReports.IsRunning &&
-            nodeProbe is null && failures.Pending && failures.TryBegin(DateTimeOffset.Now))
-        {
-            _ = RefreshAfterNodeFailure();
-            return;
-        }
+        var now = DateTimeOffset.Now;
         if (routingMode != "direct" && session is { Active: true } current && activeNode is { } currentNode)
         {
-            var now = DateTimeOffset.Now;
             if (currentNode == CoreSession.Automatic && !readingMember && now >= nextMemberRead)
                 _ = ReadAutomaticMember(current);
-            if (!latencyReports.IsRunning && nodeProbe is null && now >= nextNodeCheck) _ = OptimizeNodes(current, currentNode);
+            if (!latencyReports.IsRunning && nodeProbe is null)
+            {
+                if (now >= nextNodeCheck) { _ = OptimizeNodes(current, currentNode); return; }
+                if (selectedNode == CoreSession.Automatic && currentNode != CoreSession.Blocked && now >= nextPathCheck)
+                {
+                    _ = OptimizeNodes(current, currentNode, checkActivePath: true);
+                    return;
+                }
+            }
         }
+        if (CanRefreshActiveSubscription && !awaitingSubscriptionRecovery && session is { Active: true } && !latencyReports.IsRunning &&
+            nodeProbe is null && failures.Pending && failures.TryBegin(now)) _ = RefreshAfterNodeFailure();
     }
 
     async Task ReadAutomaticMember(CoreSession current)
@@ -619,7 +627,7 @@ internal sealed class TunnelController : IDisposable
             : $"自动选择地区 · {NodeOptimizer.RegionName(region)}");
     }
 
-    async Task OptimizeNodes(CoreSession current, string currentNode)
+    async Task OptimizeNodes(CoreSession current, string currentNode, bool checkActivePath = false)
     {
         using var pending = new CancellationTokenSource();
         nodeProbe = pending;
@@ -629,12 +637,22 @@ internal sealed class TunnelController : IDisposable
             bool confirm = CanRefreshActiveSubscription;
             int version = profileVersion;
             var settings = NodeCheckSettings.Load();
+            nextPathCheck = DateTimeOffset.Now + ActivePathCheckInterval;
             string? measuredMember = await CaptureMeasurementNode(current);
+            if (checkActivePath)
+            {
+                if (measuredMember is null || await NodeOptimizer.CanTransfer(current, measuredMember, pending.Token)) return;
+                await Task.Delay(500, pending.Token);
+                if (await NodeOptimizer.CanTransfer(current, measuredMember, pending.Token)) return;
+                nextPathCheck = DateTimeOffset.Now.AddMinutes(1);
+            }
             var samples = automatic
                 ? await optimizer.Measure(current, nodes, measuredMember, pending.Token, confirmFailures: confirm, settings: settings)
                 : await optimizer.Measure(current, [currentNode], measuredMember, pending.Token,
                     restrictRegion: false, confirmFailures: confirm, settings: settings);
             if (pending.IsCancellationRequested || session != current || !current.Active || activeNode != currentNode)
+                return;
+            if (checkActivePath && (routingMode == "direct" || selectedNode != CoreSession.Automatic || measuredMember != State.ActiveNode))
                 return;
             if (Busy)
             {
@@ -659,7 +677,7 @@ internal sealed class TunnelController : IDisposable
                 currentNode == CoreSession.Blocked || samples.Length == 0);
             if (outageConfirmed && await TryRecoverSubscription(current, now)) return;
 
-            var decision = optimizer.Evaluate(samples, currentNode, now, settings);
+            var decision = optimizer.Evaluate(samples, currentNode, now, settings, checkActivePath ? measuredMember : null);
             nextNodeCheck = now + (noReachableNodes ? SubscriptionRecoveryInterval : decision.NextCheck);
             if (decision.SwitchTo is { } node)
             {
@@ -677,6 +695,8 @@ internal sealed class TunnelController : IDisposable
                     awaitingSubscriptionRecovery = false;
                     RecordSubscriptionEvent("已使用新订阅中的可用节点恢复代理");
                 }
+                else if (switched.Ok && checkActivePath && node != measuredMember)
+                    RecordSubscriptionEvent($"当前节点连续传输失败 · 已切换到 {node}");
             }
         }
         catch (OperationCanceledException) when (pending.IsCancellationRequested) { }
@@ -750,6 +770,13 @@ internal sealed class TunnelController : IDisposable
         if (selectedNode != CoreSession.Automatic || routingMode == "direct" || activeAtStart is null ||
             (activeNode == CoreSession.Automatic ? automaticMember : activeNode) != activeAtStart) return;
         var now = DateTimeOffset.Now;
+        if (samples.Any(sample => sample.Name == activeAtStart &&
+                (sample.LatencyMs is null || sample.SpeedStatus is "failed" or "timeout")) &&
+            samples.Any(sample => sample.Name != activeAtStart && optimizer.Matches(sample.Name) && sample.DownloadMbps is > 0))
+        {
+            nextPathCheck = now;
+            return;
+        }
         if (optimizer.ObserveManualRound(samples, activeAtStart, now, settings))
         {
             var check = now.AddMinutes(3);
