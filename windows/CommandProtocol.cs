@@ -27,7 +27,7 @@ internal sealed record SubscriptionInfo(string Name, string SourceKind, int? Nod
 internal sealed record NodeMeasurement(string Name, int? LatencyMs, double? DownloadMbps, string? SpeedStatus = null);
 
 internal sealed record LatencyRow(string Name, int? LatencyMs = null, string Status = "pending", DateTimeOffset? TestedAt = null,
-    double? DownloadMbps = null, string? SpeedStatus = null, bool ActiveAtStart = false);
+    double? DownloadMbps = null, string? SpeedStatus = null, bool ActiveAtStart = false, DateTimeOffset? SpeedTestedAt = null);
 internal sealed record LatencyReport(DateTimeOffset StartedAt, DateTimeOffset? FinishedAt, LatencyRow[] Rows,
     string Status, string? Notice = null, string Region = "any");
 

@@ -73,6 +73,7 @@ public partial class TaskbarBar : Window
         var style = GetWindowLongPtr(handle, exStyle).ToInt64();
         SetWindowLongPtr(handle, exStyle, new IntPtr(style | 0x08000000 | 0x80)); // NOACTIVATE | TOOLWINDOW
         controller.Changed += UpdateState;
+        controller.ReportChanged += UpdateState;
         controller.TrafficChanged += UpdateTraffic;
         SystemEvents.UserPreferenceChanged += ThemeChanged;
         SystemEvents.DisplaySettingsChanged += DisplaysChanged;
@@ -86,6 +87,7 @@ public partial class TaskbarBar : Window
         stopping = true;
         timer.Stop();
         controller.Changed -= UpdateState;
+        controller.ReportChanged -= UpdateState;
         controller.TrafficChanged -= UpdateTraffic;
         SystemEvents.UserPreferenceChanged -= ThemeChanged;
         SystemEvents.DisplaySettingsChanged -= DisplaysChanged;
@@ -116,12 +118,12 @@ public partial class TaskbarBar : Window
     {
         var state = controller.State;
         Node.Text = TunnelMetrics.NodeName(state);
-        var sample = state.NodeQuality.FirstOrDefault(x => x.Name == state.ActiveNode);
+        var sample = state.ActiveNode is { } node ? controller.NodeResults.GetValueOrDefault(node) : null;
         string latency = sample?.LatencyMs is int ms ? $"{ms} ms" : "— ms";
         string speed = sample?.DownloadMbps is double mbps ? $"{mbps:0.##} Mbps" : "— Mbps";
         Quality.Text = !state.Connected ? "biu" : state.RoutingMode == "direct" ? "直接访问网络" : $"{latency}   ·   {speed}";
         Indicator.Fill = SystemParameters.HighContrast ? SystemColors.HighlightBrush : Ink(state.Connected ? "#118C79" : "#858F9E");
-        string measured = state.LastNodeCheck?.ToLocalTime().ToString("HH:mm") ?? "等待测速";
+        string measured = TunnelMetrics.NodeTestTime(sample)?.ToLocalTime().ToString("HH:mm") ?? "等待测速";
         Surface.ToolTip = state.Connected && state.RoutingMode == "direct" ? "直连策略。右侧显示实时下载与上传。"
             : state.Connected
             ? $"{Node.Text}\n节点测速（{measured}）  {latency}  /  {speed}\n右侧箭头显示隧道实时下载与上传。单击打开主窗口。"

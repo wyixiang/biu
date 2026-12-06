@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Windows;
 using System.Windows.Automation;
@@ -17,18 +18,16 @@ public partial class MainWindow : Window
     bool populating, refreshingQuota, sortingNodes, showingAllNodes;
     PanelView currentPage;
     string? pickerRegion;
-    NodeRow[] displayedNodes = [];
+    readonly ObservableCollection<NodeRow> displayedNodes = [];
     string? displayedPolicy;
     string[]? displayedIkerRules;
     string? lastControllerMessage;
-    string? measuredNode;
-    int? measuredLatency;
-    DateTimeOffset measuredAt;
 
     internal MainWindow(TunnelController controller, bool useTun)
     {
         this.controller = controller;
         InitializeComponent();
+        Nodes.ItemsSource = displayedNodes;
         LatencyView.Attach(controller, RefreshLatency);
         Height = Math.Min(Height, SystemParameters.WorkArea.Height);
         Modes.SelectedIndex = useTun ? 1 : 0;
@@ -110,7 +109,6 @@ public partial class MainWindow : Window
         UpdateTraffic();
         Delay.Visibility = ShowIf(state.Connected && !direct);
         Delay.IsEnabled = idle;
-        RefreshQuality(state);
         RefreshLatency();
         RefreshCountdown();
 
@@ -245,30 +243,18 @@ public partial class MainWindow : Window
 
     void RefreshQuality(TunnelState state)
     {
-        if (!state.Connected || measuredNode != state.ActiveNode)
-        {
-            measuredNode = null;
-            measuredLatency = null;
-        }
         if (!state.Connected || state.RoutingMode == "direct")
         {
             QualitySummary.Text = "节点质量";
             QualityTime.Text = "";
             return;
         }
-        var sample = state.ActiveNode == CoreSession.Automatic ? null
-            : state.NodeQuality.FirstOrDefault(x => x.Name == state.ActiveNode);
-        bool manual = measuredLatency.HasValue &&
-            (sample?.LatencyMs is null || state.LastNodeCheck is null || measuredAt > state.LastNodeCheck);
-        var latency = manual ? measuredLatency : sample?.LatencyMs;
-        string ping = latency is { } ms ? $"{ms} ms" : "—";
-        string speed = sample?.DownloadMbps is { } mbps ? $"{mbps:0.##} Mbps" : "—";
+        var sample = state.ActiveNode is { } node ? controller.NodeResults.GetValueOrDefault(node) : null;
+        string ping = sample?.TestedAt is not null ? TunnelMetrics.NodeDelay(sample) : "—";
+        string speed = sample?.SpeedTestedAt is not null ? TunnelMetrics.NodeBandwidth(sample.DownloadMbps, sample.SpeedStatus) : "—";
         QualitySummary.Text = $"延迟  {ping}     ·     下载测速  {speed}";
-        if (manual && sample?.DownloadMbps.HasValue == true && state.LastNodeCheck is { } autoAt)
-            QualityTime.Text = $"手动测延迟 {LocalTime(measuredAt)}  ·  自动测速 {LocalTime(autoAt)}";
-        else if (manual) QualityTime.Text = $"手动测延迟 {LocalTime(measuredAt)}";
-        else if (sample is not null && state.LastNodeCheck is { } last)
-            QualityTime.Text = $"最近自动测速 {LocalTime(last)}";
+        if (TunnelMetrics.NodeTestTime(sample) is { } last)
+            QualityTime.Text = $"最近测速 {LocalTime(last)}";
         else QualityTime.Text = state.SelectedNode == CoreSession.Automatic ? "等待当前节点的测速结果" : "可手动测试当前节点延迟";
     }
 
@@ -338,7 +324,8 @@ public partial class MainWindow : Window
 
     void RefreshLatency()
     {
-        if (currentPage == PanelView.Latency) LatencyView.Render(measuredNode, measuredLatency, measuredAt);
+        RefreshQuality(controller.State);
+        if (currentPage == PanelView.Latency) LatencyView.Render();
         else if (currentPage == PanelView.Nodes) RefreshNodePicker();
     }
 
@@ -360,7 +347,8 @@ public partial class MainWindow : Window
             showingAllNodes = false;
         }
         bool limited = state.AutoRegion != "any";
-        bool filtered = limited && !showingAllNodes;
+        string testRegion = showingAllNodes ? "any" : state.AutoRegion;
+        bool filtered = testRegion != "any";
         var region = NodeOptimizer.RegionName(state.AutoRegion);
         var candidatesInRegion = state.Nodes.Count(name => NodeOptimizer.MatchesRegion(name, state.AutoRegion));
         NodeRegionSummary.Text = !available || !limited ? "" : filtered
@@ -371,6 +359,8 @@ public partial class MainWindow : Window
         NodeFilter.Visibility = ShowIf(available);
         NodeColumns.Visibility = ShowIf(available);
         Nodes.IsEnabled = available && !state.Busy;
+        var report = controller.Report;
+        bool running = report?.Status == "running";
         NodeSort.Content = sortingNodes ? "恢复默认顺序" : "按延迟排序";
         string query = NodeSearch.Text.Trim();
         NodeSearchHint.Visibility = ShowIf(NodeSearch.Text.Length == 0);
@@ -378,45 +368,30 @@ public partial class MainWindow : Window
         NodeRow[] rows = [];
         if (available)
         {
-            var report = controller.Report;
-            var manual = report?.Rows.ToLookup(x => x.Name);
-            var automatic = state.NodeQuality.ToLookup(x => x.Name);
+            var latest = controller.NodeResults;
+            var progress = running ? report?.Rows.ToLookup(row => row.Name) : null;
             var candidates = state.Nodes.Where(name => name == CoreSession.Automatic ||
-                NodeOptimizer.MatchesRegion(name, filtered ? state.AutoRegion : "any")).Select(name =>
+                NodeOptimizer.MatchesRegion(name, testRegion)).Select(name =>
             {
                 bool auto = name == CoreSession.Automatic;
                 string label = auto ? "自动选择" : name;
                 bool active = name == state.ActiveNode;
                 string badge = active ? "当前使用" : name == state.SelectedNode ? "已选择" : "";
-                var reading = manual?[name].FirstOrDefault();
-                var recent = automatic[name].FirstOrDefault();
-                var manualReading = reading is not null &&
-                    (report?.Status == "running" || recent is null || reading.TestedAt >= state.LastNodeCheck) ? reading : null;
-                int? delay = manualReading is null ? recent?.LatencyMs : manualReading.LatencyMs;
-                bool cancelled = report?.Status == "cancelled";
-                string latency = auto ? "" : manualReading is not null ? TunnelMetrics.NodeDelay(manualReading, cancelled)
-                    : delay is int ms ? $"{ms} ms" : "未测";
-                string speed = auto ? "" : manualReading is not null
-                    ? TunnelMetrics.NodeBandwidth(manualReading.DownloadMbps, manualReading.SpeedStatus, cancelled)
-                    : TunnelMetrics.NodeBandwidth(recent?.DownloadMbps, recent?.SpeedStatus);
-                if (name == measuredNode && measuredLatency.HasValue &&
-                    (state.LastNodeCheck is null || measuredAt > state.LastNodeCheck) &&
-                    (reading?.TestedAt is null || measuredAt > reading.TestedAt))
-                {
-                    delay = measuredLatency;
-                    latency = $"{measuredLatency} ms";
-                }
-                return new NodeRow(name, label, badge, active, delay, latency, speed);
+                var sample = latest.GetValueOrDefault(name) ?? progress?[name].FirstOrDefault();
+                string latency = auto ? "" : sample is null ? "未测" : TunnelMetrics.NodeDelay(sample);
+                string speed = auto ? "" : TunnelMetrics.NodeBandwidth(sample?.DownloadMbps, sample?.SpeedStatus);
+                return new NodeRow(name, label, badge, active, sample?.LatencyMs, latency, speed);
             }).Where(row => row.Label.Contains(query, StringComparison.OrdinalIgnoreCase));
             var ordered = candidates.OrderBy(row => row.Name != CoreSession.Automatic);
             rows = (sortingNodes ? ordered.ThenBy(row => row.Delay ?? int.MaxValue)
                 : ordered.ThenBy(row => !row.Active)).ToArray();
         }
-        if (!displayedNodes.SequenceEqual(rows))
+        for (int i = 0; i < rows.Length; i++)
         {
-            displayedNodes = rows;
-            Nodes.ItemsSource = displayedNodes;
+            if (i == displayedNodes.Count) displayedNodes.Add(rows[i]);
+            else if (displayedNodes[i] != rows[i]) displayedNodes[i] = rows[i];
         }
+        while (displayedNodes.Count > rows.Length) displayedNodes.RemoveAt(displayedNodes.Count - 1);
         NodeEmpty.Visibility = ShowIf(rows.Length == 0);
         NodeEmpty.Text = direct ? "直连模式无需选择代理节点。" : !state.Connected ? "连接后可以选择节点。"
             : query.Length > 0 && filtered ? "所选地区内没有匹配的节点。"
@@ -533,18 +508,8 @@ public partial class MainWindow : Window
 
     async void DelayClick(object sender, RoutedEventArgs args)
     {
-        var node = controller.State.ActiveNode;
         OpenLatencyPage();
-        var result = await controller.Execute(new("delay"));
-        if (result.Ok && result.LatencyMs is { } latency)
-        {
-            measuredNode = node;
-            measuredLatency = latency;
-            measuredAt = DateTimeOffset.Now;
-            RefreshQuality(controller.State);
-            RefreshLatency();
-        }
-        ShowResult(result);
+        ShowResult(await controller.Execute(new("delay")));
     }
 
     void OnClosing(object? sender, CancelEventArgs args)

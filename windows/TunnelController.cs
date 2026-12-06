@@ -64,7 +64,7 @@ internal sealed class TunnelController : IDisposable
     }
     public bool Busy { get; private set; }
     public LatencyReport? Report => latencyReports.Current;
-    public LatencyReport? LastCompletedReport => latencyReports.LastCompleted;
+    public IReadOnlyDictionary<string, LatencyRow> NodeResults => latencyReports.Latest;
     public event Action? ReportChanged
     {
         add => latencyReports.Changed += value;
@@ -440,6 +440,7 @@ internal sealed class TunnelController : IDisposable
         bool retry = !latency.HasValue && CanRefreshActiveSubscription;
         if (retry) latency = await NodeOptimizer.ReadDelay(active, node, default, manual: true, settings: settings);
         ObserveNodeHealth([(node, latency.HasValue, retry && !latency.HasValue)]);
+        latencyReports.RecordDelay(node, latency, DateTimeOffset.Now);
         if (!latency.HasValue) throw new TunnelException("当前节点延迟测试失败或超时。");
         return Result(true, $"当前节点延迟 · {latency} ms") with { LatencyMs = latency };
     }
@@ -739,6 +740,7 @@ internal sealed class TunnelController : IDisposable
                 ObserveNodeHealth(samples.Select(s => (s.Name, s.LatencyMs.HasValue, !s.LatencyMs.HasValue)).ToArray());
             nodeQuality = samples;
             lastNodeCheck = now;
+            latencyReports.RecordAutomatic(samples, now);
             Changed?.Invoke();
             if (!automatic)
             {

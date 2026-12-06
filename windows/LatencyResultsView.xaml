@@ -18,15 +18,7 @@
       </StackPanel>
     </Border>
     <StackPanel Grid.Row="1" Margin="1,0,1,8">
-      <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-        <RadioButton x:Name="ManualHistory" Content="手动测速" IsChecked="True" Checked="HistoryChanged" Margin="0,0,16,0"/>
-        <RadioButton x:Name="AutomaticHistory" Content="自动测速" Checked="HistoryChanged"/>
-      </StackPanel>
-      <DockPanel>
-        <Button x:Name="PreviousRound" DockPanel.Dock="Right" Click="PreviousClick" Visibility="Collapsed"
-                Padding="8,2" MinHeight="26" Margin="8,0,0,0" Content="上次完整结果"/>
-        <TextBlock x:Name="RoundSummary" FontWeight="SemiBold" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
-      </DockPanel>
+      <TextBlock x:Name="RoundSummary" FontWeight="SemiBold" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
       <TextBlock x:Name="RoundDetails" Style="{DynamicResource Caption}" Margin="0,3,0,0" TextWrapping="Wrap"/>
       <ProgressBar x:Name="RoundProgress" Height="4" Margin="0,6,0,0" Foreground="#358B70" Background="#E5EEE8"
                    Visibility="Collapsed" AutomationProperties.Name="测速进度"/>
@@ -41,7 +33,7 @@
           <TextBlock Text="节点" Style="{DynamicResource Caption}"/>
           <Button x:Name="SortDelay" Grid.Column="1" Content="延迟 ↑" Padding="3,0" MinHeight="21" HorizontalAlignment="Right" Click="SortDelayClick" ToolTip="按延迟从低到高排列"/>
           <Button x:Name="SortSpeed" Grid.Column="2" Content="下载速度" Padding="3,0" MinHeight="21" HorizontalAlignment="Right" Click="SortSpeedClick" ToolTip="按下载速度从高到低排列"/>
-          <TextBlock x:Name="LastColumn" Grid.Column="3" Text="测试时间" Style="{DynamicResource Caption}" TextAlignment="Right"/>
+          <TextBlock Grid.Column="3" Text="更新时间" Style="{DynamicResource Caption}" TextAlignment="Right"/>
         </Grid>
         <ListView Grid.Row="1" x:Name="LatencyList" Background="Transparent" BorderThickness="0"
                   ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Visible"
@@ -61,13 +53,15 @@
                 <DockPanel Margin="0,0,6,0">
                   <Border DockPanel.Dock="Right" Padding="5,1" CornerRadius="4" Background="#DCEFE2"
                           Visibility="{Binding CurrentBadge}" VerticalAlignment="Center" Margin="5,0,0,0">
-                    <TextBlock Text="{Binding BadgeText}" FontSize="11" Foreground="#184A3F"/>
+                    <TextBlock Text="当前" FontSize="11" Foreground="#184A3F"/>
                   </Border>
                   <TextBlock x:Name="RowNode" Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}"/>
                 </DockPanel>
                 <TextBlock x:Name="RowLatency" Grid.Column="1" Text="{Binding Result}" TextAlignment="Right"
-                           FontWeight="SemiBold" Foreground="{Binding ResultBrush}" Typography.NumeralAlignment="Tabular"/>
-                <TextBlock x:Name="RowSpeed" Grid.Column="2" Text="{Binding Bandwidth}" TextAlignment="Right" Typography.NumeralAlignment="Tabular"/>
+                           ToolTip="{Binding LatencyTime}" FontWeight="SemiBold" Foreground="{Binding ResultBrush}"
+                           Typography.NumeralAlignment="Tabular"/>
+                <TextBlock x:Name="RowSpeed" Grid.Column="2" Text="{Binding Bandwidth}" ToolTip="{Binding SpeedTime}"
+                           TextAlignment="Right" Typography.NumeralAlignment="Tabular"/>
                 <TextBlock x:Name="RowTime" Grid.Column="3" Text="{Binding Time}" TextAlignment="Right"
                            Style="{DynamicResource Caption}" Typography.NumeralAlignment="Tabular"/>
               </Grid>

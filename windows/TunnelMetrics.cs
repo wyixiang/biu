@@ -44,4 +44,7 @@ internal static class TunnelMetrics
         "testing" => "测试中",
         _ => "等待"
     };
+
+    public static DateTimeOffset? NodeTestTime(LatencyRow? row) =>
+        row?.SpeedTestedAt is { } speed && (row.TestedAt is null || speed > row.TestedAt) ? speed : row?.TestedAt;
 }
