@@ -175,7 +175,8 @@ internal sealed class TunnelController : IDisposable
         "select" when request.Argument is { } node => Run("正在切换节点…",
             () => Select(node), "切换节点失败。"),
         "delay" => Run("正在测速…", Delay, "测速失败或超时，请尝试其他节点。"),
-        "latency-start" => Task.FromResult(StartLatencyReport()),
+        "latency-start" when request.Argument is null or "any" or "japan" or "us" =>
+            Task.FromResult(StartLatencyReport(request.Argument)),
         "latency-status" => Task.FromResult(Result(true, Report is null ? "还没有测速记录。" : "节点测速结果。") with { Report = Report }),
         "latency-cancel" => Task.FromResult(CancelLatencyReport()),
         "list-rules" when request.Argument is "rules" or "overrides" or "ikerConfig" =>
@@ -461,15 +462,15 @@ internal sealed class TunnelController : IDisposable
         catch (Exception) { return null; }
     }
 
-    CommandResult StartLatencyReport()
+    CommandResult StartLatencyReport(string? testRegion)
     {
         if (latencyReports.IsRunning) return Result(true, "本轮测速已在进行。") with { Report = Report };
         if (Busy) return Result(false, "正在执行其他操作，请稍后再试。");
         if (session is not { Active: true } current) return Result(false, "请先连接再测速。");
         bool automaticAtStart = selectedNode == CoreSession.Automatic;
-        string region = automaticAtStart ? optimizer.Region : "any";
+        string region = testRegion ?? (automaticAtStart ? optimizer.Region : "any");
         var candidates = nodes.Where(name => name is not (CoreSession.Automatic or CoreSession.Blocked) &&
-            (region == "any" || optimizer.Matches(name))).Distinct(StringComparer.Ordinal).ToArray();
+            NodeOptimizer.MatchesRegion(name, region)).Distinct(StringComparer.Ordinal).ToArray();
         if (candidates.Length == 0) return Result(false, "当前范围内没有可测速的节点。");
         CancelNodeProbe();
         int version = profileVersion;

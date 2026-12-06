@@ -327,7 +327,15 @@
       <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
       <Border Style="{StaticResource Card}" Background="{StaticResource HeroFill}" Padding="16,13" Margin="0,0,0,10">
         <StackPanel>
-          <TextBlock Text="选择节点" FontSize="24" FontWeight="SemiBold"/>
+          <DockPanel>
+            <Button x:Name="TestPickerNodes" DockPanel.Dock="Right" Content="开始测速" Click="TestPickerNodesClick"
+                    VerticalAlignment="Center" Margin="8,0,0,0"/>
+            <StackPanel>
+              <TextBlock Text="选择节点" FontSize="24" FontWeight="SemiBold"/>
+              <TextBlock x:Name="NodeTestStatus" Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis"
+                         AutomationProperties.LiveSetting="Polite" Margin="0,3,0,0" Visibility="Collapsed"/>
+            </StackPanel>
+          </DockPanel>
           <Grid x:Name="RegionRow" Margin="0,8,0,0">
             <Grid.ColumnDefinitions><ColumnDefinition Width="78"/><ColumnDefinition Width="145"/>
               <ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
@@ -341,7 +349,7 @@
             <TextBlock Grid.Column="2" x:Name="NodeRegionSummary" Style="{StaticResource Caption}"
                        Margin="10,0,7,0" TextTrimming="CharacterEllipsis"/>
             <Button Grid.Column="3" x:Name="ToggleNodeRegion" Content="显示全部" Padding="9,4"
-                    Click="ToggleNodeRegionClick" ToolTip="只改变列表显示，自动选区保持当前设置"/>
+                    Click="ToggleNodeRegionClick" ToolTip="改变列表和本页测速的地区范围"/>
           </Grid>
           <DockPanel x:Name="NodeFilter" Margin="0,8,0,0">
             <Button x:Name="NodeSort" DockPanel.Dock="Right" Margin="8,0,0,0" Click="SortNodesClick" Content="按延迟排序"/>

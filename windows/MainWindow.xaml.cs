@@ -336,6 +336,8 @@ public partial class MainWindow : Window
         _ => "全部地区"
     };
 
+    string PickerTestRegion(TunnelState state) => showingAllNodes ? "any" : state.AutoRegion;
+
     void RefreshNodePicker()
     {
         var state = controller.State;
@@ -347,7 +349,7 @@ public partial class MainWindow : Window
             showingAllNodes = false;
         }
         bool limited = state.AutoRegion != "any";
-        string testRegion = showingAllNodes ? "any" : state.AutoRegion;
+        string testRegion = PickerTestRegion(state);
         bool filtered = testRegion != "any";
         var region = NodeOptimizer.RegionName(state.AutoRegion);
         var candidatesInRegion = state.Nodes.Count(name => NodeOptimizer.MatchesRegion(name, state.AutoRegion));
@@ -361,6 +363,20 @@ public partial class MainWindow : Window
         Nodes.IsEnabled = available && !state.Busy;
         var report = controller.Report;
         bool running = report?.Status == "running";
+        TestPickerNodes.Visibility = ShowIf(available || running);
+        TestPickerNodes.IsEnabled = running || (available && !state.Busy &&
+            state.Nodes.Any(name => NodeOptimizer.MatchesRegion(name, testRegion)));
+        TestPickerNodes.Content = running ? "停止测速" : "开始测速";
+        TestPickerNodes.ToolTip = running ? null : $"测试{NodeOptimizer.RegionName(testRegion)}的节点";
+        NodeTestStatus.Text = report?.Status switch
+        {
+            "running" => $"{NodeOptimizer.RegionName(report.Region)} · 延迟已测 {report.Rows.Count(row => row.TestedAt.HasValue)}/{report.Rows.Length}",
+            "completed" => $"{NodeOptimizer.RegionName(report.Region)} · 测速完成 {report.FinishedAt?.ToLocalTime():HH:mm}",
+            "cancelled" => "测速已停止",
+            "failed" => "测速中断",
+            _ => ""
+        };
+        NodeTestStatus.Visibility = ShowIf(available && NodeTestStatus.Text.Length > 0);
         NodeSort.Content = sortingNodes ? "恢复默认顺序" : "按延迟排序";
         string query = NodeSearch.Text.Trim();
         NodeSearchHint.Visibility = ShowIf(NodeSearch.Text.Length == 0);
@@ -396,6 +412,14 @@ public partial class MainWindow : Window
         NodeEmpty.Text = direct ? "直连模式无需选择代理节点。" : !state.Connected ? "连接后可以选择节点。"
             : query.Length > 0 && filtered ? "所选地区内没有匹配的节点。"
             : query.Length > 0 ? "没有匹配的节点。" : "当前订阅没有可选节点。";
+    }
+
+    async void TestPickerNodesClick(object sender, RoutedEventArgs args)
+    {
+        ShowFeedback("");
+        var request = controller.Report?.Status == "running"
+            ? new CommandRequest("latency-cancel") : new CommandRequest("latency-start", PickerTestRegion(controller.State));
+        ShowResult(await controller.Execute(request));
     }
 
     void SearchNodesChanged(object sender, TextChangedEventArgs args)
