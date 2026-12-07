@@ -9,18 +9,60 @@
       <StackPanel>
         <DockPanel>
           <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
-            <Button x:Name="TestRegionLatency" Content="测本区" Click="TestClick" Margin="0,0,6,0"
-                    ToolTip="测试自动选区内的所有节点"/>
             <Button x:Name="TestTopLatency" Content="测前 3" Click="TestClick" Margin="0,0,6,0"
                     ToolTip="测试自动选区内排名前三的节点和当前节点"/>
             <Button x:Name="TestAllLatency" Content="全量测速" Click="TestClick" Style="{DynamicResource PrimaryButton}"/>
           </StackPanel>
           <TextBlock Text="节点与测速" FontSize="24" FontWeight="SemiBold"/>
         </DockPanel>
-        <DockPanel Margin="0,8,0,0">
+        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+          <TextBlock Text="自动选区" FontWeight="SemiBold" VerticalAlignment="Center" Margin="0,0,8,0"/>
+          <ComboBox x:Name="Region" SelectedValuePath="Tag" SelectionChanged="RegionChanged" MinWidth="134"
+                    AutomationProperties.Name="自动选区" ToolTip="应用于前 3 节点和全量测速">
+            <ComboBoxItem Tag="any" Content="全部地区"/>
+            <ComboBoxItem Tag="japan" Content="仅限日本"/>
+            <ComboBoxItem Tag="us" Content="仅限美国"/>
+          </ComboBox>
+          <ToggleButton x:Name="AutomaticSelection" Content="自动选点" Click="AutomaticSelectionClick"
+                        Foreground="{DynamicResource Ink}" FontWeight="SemiBold" Cursor="Hand"
+                        VerticalAlignment="Center" Margin="14,0,0,0" FocusVisualStyle="{x:Null}"
+                        AutomationProperties.Name="自动选点"
+                        AutomationProperties.HelpText="开启后按倒计时测速，并在满足条件时自动切换节点">
+            <ToggleButton.Template>
+              <ControlTemplate TargetType="ToggleButton">
+                <Border x:Name="SwitchSurface" Background="Transparent" BorderBrush="Transparent"
+                        BorderThickness="1" CornerRadius="6" Padding="4,3">
+                  <StackPanel Orientation="Horizontal">
+                    <ContentPresenter VerticalAlignment="Center"/>
+                    <Border x:Name="Track" Background="#778B82" Width="35" Height="19"
+                            VerticalAlignment="Center" CornerRadius="9.5" Padding="3" Margin="7,0,0,0">
+                      <Ellipse x:Name="Thumb" Fill="White" Width="13" Height="13" HorizontalAlignment="Left"/>
+                    </Border>
+                  </StackPanel>
+                </Border>
+                <ControlTemplate.Triggers>
+                  <Trigger Property="IsChecked" Value="True">
+                    <Setter TargetName="Track" Property="Background" Value="{DynamicResource Accent}"/>
+                    <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right"/>
+                  </Trigger>
+                  <Trigger Property="IsMouseOver" Value="True">
+                    <Setter TargetName="SwitchSurface" Property="Background" Value="#DCEBE2"/>
+                  </Trigger>
+                  <Trigger Property="IsKeyboardFocused" Value="True">
+                    <Setter TargetName="SwitchSurface" Property="BorderBrush" Value="{DynamicResource Accent}"/>
+                  </Trigger>
+                  <Trigger Property="IsEnabled" Value="False">
+                    <Setter TargetName="SwitchSurface" Property="Opacity" Value="0.55"/>
+                  </Trigger>
+                </ControlTemplate.Triggers>
+              </ControlTemplate>
+            </ToggleButton.Template>
+          </ToggleButton>
+        </StackPanel>
+        <DockPanel Margin="0,6,0,0">
           <Button x:Name="TestCurrentLatency" DockPanel.Dock="Right" Content="测当前延迟" Click="TestCurrentClick"
                   VerticalAlignment="Center" Padding="9,4" Margin="8,0,0,0" Visibility="Collapsed"/>
-          <TextBlock x:Name="CurrentLatency" TextWrapping="Wrap" FontWeight="SemiBold"/>
+          <TextBlock x:Name="CurrentLatency" TextWrapping="Wrap" FontWeight="SemiBold" VerticalAlignment="Center"/>
         </DockPanel>
         <TextBlock x:Name="TestScope" Style="{DynamicResource Caption}" TextWrapping="Wrap" Margin="0,3,0,0"/>
         <TextBlock x:Name="LatencyCountdown" Margin="0,4,0,0" Foreground="{DynamicResource Accent}" Typography.NumeralAlignment="Tabular"/>
@@ -38,17 +80,8 @@
       <Grid>
         <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
         <DockPanel Margin="0,2,0,7">
-          <StackPanel x:Name="RegionControls" DockPanel.Dock="Right" Orientation="Horizontal" Margin="8,0,0,0">
-            <TextBlock Text="自动选区" Style="{DynamicResource Caption}" Margin="0,0,6,0"/>
-            <ComboBox x:Name="Region" SelectedValuePath="Tag" SelectionChanged="RegionChanged" MinWidth="105"
-                      AutomationProperties.Name="自动选择节点的地区范围">
-              <ComboBoxItem Tag="any" Content="全部地区"/>
-              <ComboBoxItem Tag="japan" Content="仅限日本"/>
-              <ComboBoxItem Tag="us" Content="仅限美国"/>
-            </ComboBox>
-            <Button x:Name="ToggleRegion" Content="显示全部" Padding="8,3" Margin="6,0,0,0" Click="ToggleRegionClick"
-                    ToolTip="改变列表显示的地区范围"/>
-          </StackPanel>
+          <Button x:Name="ToggleRegion" DockPanel.Dock="Right" Content="显示全部" Padding="8,3"
+                  Margin="8,0,0,0" Click="ToggleRegionClick" ToolTip="改变列表显示的地区范围"/>
           <Grid>
             <TextBox x:Name="NodeSearch" TextChanged="SearchChanged" AutomationProperties.Name="搜索节点名称"/>
             <TextBlock x:Name="SearchHint" Text="搜索节点名称" Style="{DynamicResource Caption}" Margin="9,0,0,0"
@@ -83,7 +116,7 @@
                           Visibility="{Binding BadgeVisibility}" VerticalAlignment="Center" Margin="5,0,0,0">
                     <TextBlock Text="{Binding Badge}" FontSize="11" Foreground="#184A3F"/>
                   </Border>
-                  <TextBlock x:Name="RowNode" Text="{Binding Label}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Label}"/>
+                  <TextBlock x:Name="RowNode" Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}"/>
                 </DockPanel>
                 <TextBlock x:Name="RowLatency" Grid.Column="1" Text="{Binding Result}" TextAlignment="Right"
                            ToolTip="{Binding LatencyTime}" FontWeight="SemiBold" Foreground="{Binding ResultBrush}"

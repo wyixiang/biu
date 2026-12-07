@@ -116,7 +116,8 @@ public partial class MainWindow : Window
             UpdateConnectionCaption();
 
             SelectedNodeLabel.Text = direct ? "直连" : state.SelectedNode is not null and not CoreSession.Automatic
-                ? state.SelectedNode : $"自动选择 · {AutoRegionLabel(state.AutoRegion)}";
+                ? state.SelectedNode == CoreSession.Blocked ? "手动选点 · 待选择" : state.SelectedNode
+                : $"自动选点 · {AutoRegionLabel(state.AutoRegion)}";
         }
         finally { populating = false; }
 
@@ -142,7 +143,7 @@ public partial class MainWindow : Window
         ConnectionDetail.Text = !state.Connected ? Modes.SelectedIndex == 1
             ? "TUN 全系统 · 连接时需要管理员权限" : ModeName()
             : state.RoutingMode == "direct" ? ModeName()
-            : $"{ModeName()} · {(state.SelectedNode == CoreSession.Automatic ? "自动选择" : "手动选点")}";
+            : $"{ModeName()} · {(state.SelectedNode == CoreSession.Automatic ? "自动选点" : "手动选点")}";
     }
 
     void UpdateTraffic()

@@ -43,10 +43,10 @@ internal sealed class NodeCheckSchedule
         if (kind == NodeCheckKind.Recovery) NextRecovery = null;
     }
 
-    public void RestartForManual(DateTimeOffset now, bool coversAllNodes)
+    public void RestartForManual(DateTimeOffset now, bool coversFullScope)
     {
         NextTop = now + TopInterval;
-        if (coversAllNodes) NextFull = now + FullInterval;
+        if (coversFullScope) NextFull = now + FullInterval;
     }
 
     public void RestoreRoutineChecks(DateTimeOffset top, DateTimeOffset full)
@@ -59,6 +59,8 @@ internal sealed class NodeCheckSchedule
     {
         if (NextRecovery is null || when < NextRecovery) NextRecovery = when;
     }
+
+    public void ClearRecovery() => NextRecovery = null;
 
     public void Retry(NodeCheckKind kind, DateTimeOffset when)
     {

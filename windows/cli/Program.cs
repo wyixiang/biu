@@ -18,10 +18,11 @@ const string usage = """
       connect [--proxy | --tun]      连接，默认使用 Windows 系统代理
       nodes                          列出当前连接的节点
       auto-region [any | japan | us]  查看或设置本机自动选区（全部地区、仅限日本、仅限美国）
-      select <节点名称 | Automatic>  切换节点，Automatic 为自动选择
+      select <节点名称>              立即使用指定节点
+      auto-select [on|off]           查看、开启或关闭自动选点
       delay                          测量当前节点延迟
       latency start|status|cancel    测试候选节点、查看逐项结果或取消本轮
-      latency start top3|any|japan|us  测前 3、全部或指定地区
+      latency start top3|full|any|japan|us  测前 3、自动选区全量或指定地区
       show latency                   打开节点与测速面板
       show rules                     查看路由匹配顺序、例外和内置规则集
       rules list [--overrides | --iker-config]  查看生效规则、本机例外或共享配置
@@ -92,7 +93,7 @@ try
             new("subscription-period", billing + "/month"),
         ["import", "--yaml", var path] => new("import-yaml", Path.GetFullPath(path)),
         ["latency", var action] when action is "start" or "status" or "cancel" => new("latency-" + action),
-        ["latency", "start", var scope] when scope is "top3" or "any" or "japan" or "us" => new("latency-start", scope),
+        ["latency", "start", var scope] when scope is "top3" or "full" or "any" or "japan" or "us" => new("latency-start", scope),
         ["show", "latency"] => new("show-latency"),
         ["show", "rules"] => new("show-rules"),
         ["rules", "list"] => new("list-rules", "rules"),
@@ -111,6 +112,8 @@ try
             action is "export" or "merge" && int.TryParse(number, NumberStyles.None, CultureInfo.InvariantCulture, out int days) &&
             days is >= 1 and <= 14 => LogExchange(action, path, days),
         ["select", var node] when node.Length > 0 => new("select", node),
+        ["auto-select"] => new("auto-select"),
+        ["auto-select", var mode] when mode is "on" or "off" => new("auto-select", mode),
         _ => null
     };
     if (request is null)

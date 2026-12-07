@@ -132,7 +132,7 @@ internal sealed class TunnelController : IDisposable
         systemProxy = proxy;
         nodes = resumed.Nodes;
         activeNode = resumed.ActiveNode;
-        selectedNode = held.SelectedNode is { } selected && nodes.Contains(selected) ? selected
+        selectedNode = held.SelectedNode is { } selected && (selected == CoreSession.Blocked || nodes.Contains(selected)) ? selected
             : nodes.Contains(activeNode) ? activeNode : nodes[0];
         mode = held.Mode;
         routingMode = held.RoutingMode;
@@ -180,8 +180,12 @@ internal sealed class TunnelController : IDisposable
             "断开时无法恢复 Windows 代理设置。"),
         "select" when request.Argument is { } node => Run("正在切换节点…",
             () => Select(node), "切换节点失败。"),
+        "auto-select" when request.Argument is null => Task.FromResult(Result(true,
+            selectedNode == CoreSession.Automatic ? "自动选点已开启。" : "自动选点已关闭。")),
+        "auto-select" when request.Argument is "on" or "off" => Run("正在更改自动选点…",
+            () => SetAutomatic(request.Argument == "on"), "无法更改自动选点。"),
         "delay" => Run("正在测速…", Delay, "测速失败或超时，请尝试其他节点。"),
-        "latency-start" when request.Argument is null or "any" or "japan" or "us" or "top3" =>
+        "latency-start" when request.Argument is null or "full" or "any" or "japan" or "us" or "top3" =>
             Task.FromResult(StartLatencyReport(request.Argument)),
         "latency-status" => Task.FromResult(Result(true, Report is null ? "还没有测速记录。" : "节点测速结果。") with { Report = Report }),
         "latency-cancel" => Task.FromResult(CancelLatencyReport()),
@@ -358,7 +362,7 @@ internal sealed class TunnelController : IDisposable
                 File.Move(CoreSession.PendingProvider, CoreSession.Provider, overwrite: true);
             var available = await candidate.Start(tun, CoreSession.Provider);
             var saved = File.Exists(CoreSession.Choice) ? File.ReadAllText(CoreSession.Choice) : "";
-            var node = available.Contains(saved) ? saved : available[0];
+            var node = saved == CoreSession.Blocked || available.Contains(saved) ? saved : available[0];
             var actual = node == CoreSession.Automatic ? optimizer.InitialNode(available, DateTimeOffset.Now) : node;
             await candidate.Select(actual);
             await candidate.SetRoutingMode(routingMode);
@@ -404,43 +408,69 @@ internal sealed class TunnelController : IDisposable
 
     async Task<CommandResult> Select(string node)
     {
+        if (node == CoreSession.Automatic) return await SetAutomatic(true);
         var active = RequireConnection();
         if (!nodes.Contains(node)) throw new TunnelException("未找到该节点，请用 nodes 查看节点名称。");
+        if (activeNode == node) return Result(true, $"当前节点 · {node}");
+        bool automatic = selectedNode == CoreSession.Automatic;
         string? previous = State.ActiveNode;
-        var actual = node == CoreSession.Automatic ? optimizer.InitialNode(nodes, DateTimeOffset.Now) : node;
-        if (optimizer.Region != "any" && (node == CoreSession.Automatic) != (selectedNode == CoreSession.Automatic))
-            latencyReports.Cancel("节点选择范围已更改，测速已取消。");
         CancelNodeProbe();
-        bool resetRegionConnections = node == CoreSession.Automatic && optimizer.Region != "any" && selectedNode != CoreSession.Automatic;
         try
         {
-            if (resetRegionConnections) await active.BlockTunnelConnections();
-            if (!resetRegionConnections || actual != CoreSession.Blocked) await active.Select(actual);
+            await active.Select(node);
         }
         catch (Exception ex)
         {
             diagnostics.Write("node_switch", new { trigger = "manual", outcome = "failed", previous = TunnelDiagnostics.Node(previous),
-                requested = TunnelDiagnostics.Node(actual), region = optimizer.Region, errorType = ex.GetType().Name });
-            if (!resetRegionConnections) throw;
-            Stop();
-            throw new TunnelException("无法应用自动选区，已断开连接。");
+                requested = TunnelDiagnostics.Node(node), region = optimizer.Region, errorType = ex.GetType().Name });
+            throw;
         }
-        selectedNode = node;
-        activeNode = actual;
+        activeNode = node;
+        if (automatic) optimizer.Switched(node, DateTimeOffset.Now);
+        else selectedNode = node;
         diagnostics.Write("node_switch", new { trigger = "manual", outcome = "applied", previous = TunnelDiagnostics.Node(previous),
-            current = TunnelDiagnostics.Node(actual), selection = TunnelDiagnostics.Node(node), region = optimizer.Region });
+            current = TunnelDiagnostics.Node(node), automatic, region = optimizer.Region });
         awaitingSubscriptionRecovery = false;
         automaticMember = null;
-        nodeQuality = [];
-        lastNodeCheck = null;
-        schedule.RecheckAt(DateTimeOffset.Now.AddSeconds(3));
-        try { File.WriteAllText(CoreSession.Choice, node); }
+        schedule.ClearRecovery();
+        nextPathCheck = DateTimeOffset.Now + ActivePathCheckInterval;
+        return automatic ? Result(true, $"当前节点 · {node}")
+            : SaveSelection(node, $"当前节点 · {node}", "已切换节点，但无法保存选择。");
+    }
+
+    async Task<CommandResult> SetAutomatic(bool enabled)
+    {
+        var current = RequireConnection();
+        string message = enabled ? "自动选点已开启。" : "自动选点已关闭。";
+        if (enabled == (selectedNode == CoreSession.Automatic)) return Result(true, message);
+        CancelNodeProbe();
+        if (!enabled && activeNode == CoreSession.Automatic)
+        {
+            var member = await CaptureMeasurementNode(current) ?? CoreSession.Blocked;
+            await current.Select(member);
+            activeNode = member;
+            automaticMember = null;
+        }
+        string selection = enabled ? CoreSession.Automatic : activeNode ?? CoreSession.Blocked;
+        selectedNode = selection;
+        schedule.ClearRecovery();
+        var now = DateTimeOffset.Now;
+        if (enabled && State.ActiveNode is { } active) optimizer.Switched(active, now);
+        else if (enabled) schedule.RecheckAt(now);
+        nextPathCheck = now + ActivePathCheckInterval;
+        diagnostics.Write("automatic_selection_changed", new { enabled, region = optimizer.Region,
+            node = TunnelDiagnostics.Node(State.ActiveNode) });
+        return SaveSelection(selection, message, "自动选点状态已应用，但无法保存。");
+    }
+
+    CommandResult SaveSelection(string selection, string message, string failure)
+    {
+        try { File.WriteAllText(CoreSession.Choice, selection); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
-            return Result(false, "已切换节点，但无法保存选择。");
+            return Result(false, failure);
         }
-        return Result(true, actual == CoreSession.Blocked ? RegionUnavailable()
-            : $"当前节点 · {(node == CoreSession.Automatic ? "自动选择" : node)}");
+        return Result(true, message);
     }
 
     async Task<CommandResult> Delay()
@@ -483,7 +513,7 @@ internal sealed class TunnelController : IDisposable
         if (session is not { Active: true } current) return Result(false, "请先连接再测速。");
         bool automaticAtStart = selectedNode == CoreSession.Automatic;
         bool topOnly = testRegion == "top3";
-        string region = topOnly ? optimizer.Region : testRegion ?? (automaticAtStart ? optimizer.Region : "any");
+        string region = testRegion is null or "top3" or "full" ? optimizer.Region : testRegion;
         string? active = State.ActiveNode;
         var candidates = topOnly ? optimizer.TopCandidates(nodes, NodeResults, active)
             : nodes.Where(name => NodeOptimizer.MatchesRegion(name, region)).Distinct(StringComparer.Ordinal).ToArray();
@@ -492,14 +522,14 @@ internal sealed class TunnelController : IDisposable
         int version = profileVersion;
         var roundId = Guid.NewGuid();
         var settings = NodeCheckSettings.Load();
-        bool coversAll = region == "any" && !topOnly;
-        int downloadWorkers = coversAll ? current.ReportDownloadSlots : 1;
+        bool coversRoutineScope = region == optimizer.Region || region == "any";
+        int downloadWorkers = region == "any" && !topOnly ? current.ReportDownloadSlots : 1;
         Action? restoreCountdown = null;
-        if (routingMode != "direct" && (topOnly || coversAll || region == optimizer.Region))
+        if (routingMode != "direct" && coversRoutineScope)
         {
             var previousTop = schedule.NextTop;
             var previousFull = schedule.NextFull;
-            schedule.RestartForManual(DateTimeOffset.Now, coversAll);
+            schedule.RestartForManual(DateTimeOffset.Now, !topOnly);
             restoreCountdown = () => schedule.RestoreRoutineChecks(previousTop, previousFull);
         }
         diagnostics.Write("manual_report_started", new { roundId, region, routingMode, current.ProxyPort,
@@ -787,9 +817,9 @@ internal sealed class TunnelController : IDisposable
                 _ => automatic ? nodes : [currentNode]
             };
             var samples = await optimizer.Measure(current, candidates, measuredMember, pending.Token,
-                restrictRegion: automatic && (kind is NodeCheckKind.Recovery or NodeCheckKind.Path),
+                restrictRegion: kind == NodeCheckKind.Full || (automatic && (kind is NodeCheckKind.Recovery or NodeCheckKind.Path)),
                 confirmFailures: confirm, settings: settings, measureAllSpeeds: kind == NodeCheckKind.Top,
-                latencyWorkers: kind == NodeCheckKind.Full ? LatencyReportRunner.LatencyWorkers("any") : 4);
+                latencyWorkers: kind == NodeCheckKind.Full ? LatencyReportRunner.LatencyWorkers(optimizer.Region) : 4);
             if (pending.IsCancellationRequested || session != current || !current.Active || activeNode != currentNode)
                 return;
             if (checkActivePath && !StillChecking(current, currentNode, measuredMember)) return;
@@ -1078,12 +1108,12 @@ internal sealed class TunnelController : IDisposable
         if (runningNodeCheck is { } kind) return kind switch
         {
             NodeCheckKind.Top => "正在测试前 3 节点",
-            NodeCheckKind.Full => "正在测试全部节点",
+            NodeCheckKind.Full => "正在全量测速",
             _ => "正在复测节点"
         };
         var now = DateTimeOffset.Now;
         if (schedule.NextCheck <= now) return latencyReports.IsRunning ? "手动测试结束后自动测速" : "即将自动测速";
-        string plan = $"前 3 节点 {Remaining(schedule.NextTop, now)}  ·  全部节点 {Remaining(schedule.NextFull, now)}";
+        string plan = $"前 3 节点 {Remaining(schedule.NextTop, now)}  ·  全量测速 {Remaining(schedule.NextFull, now)}";
         return schedule.NextRecovery == schedule.NextCheck
             ? $"{plan}  ·  提前复测 {Remaining(schedule.NextCheck, now)}" : plan;
     }

@@ -37,7 +37,6 @@ public partial class NodePanelView : UserControl
         var report = controller.Report;
         var runningReport = report is { Status: "running" } ? report : null;
         bool picking = CanSelect(state);
-        bool direct = state.RoutingMode == "direct";
         if (configuredRegion != state.AutoRegion)
         {
             configuredRegion = state.AutoRegion;
@@ -52,24 +51,25 @@ public partial class NodePanelView : UserControl
 
         bool canStart = state.Connected && !state.Busy && runningReport is null;
         bool hasRegionNodes = state.Nodes.Any(name => NodeOptimizer.MatchesRegion(name, state.AutoRegion));
-        TestAllLatency.IsEnabled = runningReport is not null || (canStart && state.Nodes.Any(name => NodeOptimizer.MatchesRegion(name, "any")));
+        TestAllLatency.IsEnabled = runningReport is not null || (canStart && hasRegionNodes);
         TestAllLatency.Content = runningReport is not null ? "停止测试" : "全量测速";
-        TestAllLatency.ToolTip = runningReport is not null ? null : "测订阅中所有节点的延迟，再并行测速延迟前 30% 和当前节点";
+        TestAllLatency.ToolTip = runningReport is not null ? null : "测试自动选区内的全部节点";
         TestTopLatency.IsEnabled = canStart && (hasRegionNodes || active is not null);
-        TestRegionLatency.Visibility = ShowIf(picking && state.AutoRegion != "any");
-        TestRegionLatency.IsEnabled = canStart && hasRegionNodes;
-        TestRegionLatency.Content = $"测{NodeOptimizer.RegionName(state.AutoRegion)}";
         TestCurrentLatency.Visibility = ShowIf(picking);
         TestCurrentLatency.IsEnabled = active is not null && !state.Busy && runningReport is null;
+        bool automatic = state.SelectedNode == CoreSession.Automatic;
+        AutomaticSelection.Visibility = ShowIf(picking);
+        AutomaticSelection.IsChecked = automatic;
+        AutomaticSelection.IsEnabled = !state.Busy;
         TestScope.Text = !state.Connected ? "连接后可切换和测速。已保存的结果可随时查看。"
             : (region == "any" ? "显示全部节点" : $"只显示{NodeOptimizer.RegionName(region)}节点") +
-              (picking ? " · 双击节点或按 Enter 切换" : "");
+              (picking ? " · 双击节点或按 Enter 立即换点" : "") +
+              (picking && automatic ? " · 自动选点按计划运行" : "");
         var activeResult = active is null ? null : latest.GetValueOrDefault(active);
         string ping = activeResult is null ? "" : $"   {TunnelMetrics.NodeDelay(activeResult)}";
         string time = activeResult?.TestedAt is { } at ? $"（{at.ToLocalTime():HH:mm:ss}）" : "";
         CurrentLatency.Text = $"当前节点   {TunnelMetrics.NodeName(state)}{ping}{time}";
 
-        RegionControls.Visibility = ShowIf(!direct);
         Region.IsEnabled = !state.Busy;
         updatingRegion = true;
         Region.SelectedValue = state.AutoRegion;
@@ -85,8 +85,6 @@ public partial class NodePanelView : UserControl
             nodeRows = nodeRows.OrderByDescending(row => sortBySpeed ? row.Entry?.DownloadMbps ?? -1 : 0)
                 .ThenBy(row => row.Entry?.LatencyMs ?? int.MaxValue).ThenBy(row => row.Name, StringComparer.Ordinal);
         var ordered = nodeRows.ToList();
-        if (picking && state.Nodes.Contains(CoreSession.Automatic) && "自动选择".Contains(query, StringComparison.Ordinal))
-            ordered.Insert(0, new(CoreSession.Automatic, null, null, state.SelectedNode == CoreSession.Automatic ? "已选择" : ""));
 
         if (runningReport is not null)
         {
@@ -94,7 +92,7 @@ public partial class NodePanelView : UserControl
             int downloads = runningReport.Rows.Count(row => row.SpeedTestedAt.HasValue);
             int speedTargets = downloads + runningReport.Rows.Count(row => row.SpeedStatus is "queued" or "testing");
             RoundSummary.Text = runningReport.TopOnly ? $"正在测前 3 · {NodeOptimizer.RegionName(runningReport.Region)}"
-                : runningReport.Region == "any" ? "正在全量测速" : $"正在测速 · {NodeOptimizer.RegionName(runningReport.Region)}";
+                : $"正在全量测速 · {NodeOptimizer.RegionName(runningReport.Region)}";
             RoundDetails.Text = $"延迟 {delays}/{runningReport.Rows.Length}  ·  下载 {downloads}/{speedTargets}";
             RoundProgress.Maximum = Math.Max(runningReport.Rows.Length + speedTargets, 1);
             RoundProgress.Value = delays + downloads;
@@ -161,12 +159,13 @@ public partial class NodePanelView : UserControl
             await Execute(new("latency-cancel"));
             return;
         }
-        showingAll = sender == TestAllLatency;
-        string scope = sender == TestTopLatency ? "top3" : showingAll ? "any" : controller.State.AutoRegion;
-        await Execute(new("latency-start", scope));
+        await Execute(new("latency-start", sender == TestTopLatency ? "top3" : "full"));
     }
 
     async void TestCurrentClick(object sender, RoutedEventArgs e) => await Execute(new("delay"));
+
+    async void AutomaticSelectionClick(object sender, RoutedEventArgs e) =>
+        await Execute(new("auto-select", AutomaticSelection.IsChecked == true ? "on" : "off"));
 
     async void NodeDoubleClick(object sender, MouseButtonEventArgs e)
     {
@@ -190,24 +189,21 @@ public partial class NodePanelView : UserControl
 
     sealed record DisplayRow(string Name, LatencyRow? Entry, LatencyRow? Progress, string Badge)
     {
-        bool Automatic => Name == CoreSession.Automatic;
         LatencyRow? DisplayDelay => Progress is { Status: "pending" or "testing" } ? Progress : Entry ?? Progress;
-        public string Label => Automatic ? "自动选择" : Name;
         public Visibility BadgeVisibility => ShowIf(Badge.Length > 0);
-        public string Time => Automatic ? "" : TunnelMetrics.NodeTestTime(Entry)?.ToLocalTime().ToString("HH:mm:ss") ?? "—";
+        public string Time => TunnelMetrics.NodeTestTime(Entry)?.ToLocalTime().ToString("HH:mm:ss") ?? "—";
         public string? LatencyTime => Entry?.TestedAt?.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
         public string? SpeedTime => Entry?.SpeedTestedAt?.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
-        public string Bandwidth => Automatic ? "" : Progress is { SpeedStatus: "pending-ranking" or "queued" or "testing" }
+        public string Bandwidth => Progress is { SpeedStatus: "pending-ranking" or "queued" or "testing" }
             ? TunnelMetrics.NodeBandwidth(null, Progress.SpeedStatus)
             : TunnelMetrics.NodeBandwidth(Entry?.DownloadMbps ?? Progress?.DownloadMbps, Entry?.SpeedStatus ?? Progress?.SpeedStatus);
-        public string Result => Automatic ? "" : DisplayDelay is { } sample ? TunnelMetrics.NodeDelay(sample) : "未测";
+        public string Result => DisplayDelay is { } sample ? TunnelMetrics.NodeDelay(sample) : "未测";
         public Brush ResultBrush => DisplayDelay?.Status switch
         {
             "ok" => Brushes.DarkSlateBlue,
             "timeout" or "failed" => Brushes.Sienna,
             _ => Brushes.SlateGray
         };
-        public string AccessibleName => Automatic ? $"{Label} {Badge}".Trim()
-            : $"{Label} {Badge}，延迟 {Result}，下载速度 {Bandwidth}，更新时间 {Time}";
+        public string AccessibleName => $"{Name} {Badge}，延迟 {Result}，下载速度 {Bandwidth}，更新时间 {Time}";
     }
 }

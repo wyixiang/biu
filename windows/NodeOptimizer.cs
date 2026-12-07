@@ -87,7 +87,7 @@ internal sealed partial class NodeOptimizer
     {
         Reset();
         lastSwitch = now;
-        if (name is CoreSession.Blocked or CoreSession.Automatic) return;
+        if (!Matches(name)) return;
         try { File.WriteAllText(ChoicePath, name); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
