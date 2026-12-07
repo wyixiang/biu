@@ -40,17 +40,14 @@ internal sealed partial class RoutingLog
 
         var endpoint = match.Groups["endpoint"].Value;
         int separator = endpoint.LastIndexOf(':');
-        if (separator < 1 || !ushort.TryParse(endpoint.AsSpan(separator + 1), out _)) return;
-        var host = endpoint[..separator].Trim('[', ']').TrimEnd('.').ToLowerInvariant();
-        if (!IPAddress.TryParse(host, out _) && (host.Length > 253 ||
-            Uri.CheckHostName(host) != UriHostNameType.Dns ||
-            host.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('.' or '-' or '_')))) return;
+        if (separator < 1 || !ushort.TryParse(endpoint.AsSpan(separator + 1), out var port) ||
+            NormalizeTarget(endpoint[..separator]) is not { } host) return;
 
         var route = match.Groups["route"].Value;
         var record = new RouteEvent(host, match.Groups["protocol"].Value,
             route == CoreSession.Group ? "PROXY" : route, match.Groups["rule"].Value,
             match.Groups["value"].Value, failed ? "failed" : "connected", policy,
-            failed ? ClassifyFailure(line.AsSpan(match.Length)) : null);
+            failed ? ClassifyFailure(line.AsSpan(match.Length)) : null, failed ? port : null);
         var now = DateTimeOffset.Now;
         long window = now.ToUnixTimeSeconds() / 30;
         if (bucket != window) { seen.Clear(); bucket = window; }
@@ -72,12 +69,19 @@ internal sealed partial class RoutingLog
             {
                 time = now,
                 record.Target, record.Protocol, record.Route, record.Rule, record.Value, record.Outcome, record.Policy,
-                record.ErrorCategory
+                record.ErrorCategory, record.DestinationPort
             }, CommandProtocol.Json);
             File.AppendAllText(file, json + "\n");
             size += System.Text.Encoding.UTF8.GetByteCount(json) + 1;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    internal static string? NormalizeTarget(string raw)
+    {
+        var host = raw.Trim('[', ']').TrimEnd('.').ToLowerInvariant();
+        return IPAddress.TryParse(host, out _) || (host.Length <= 253 && Uri.CheckHostName(host) == UriHostNameType.Dns &&
+            host.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_')) ? host : null;
     }
 
     static string ClassifyFailure(ReadOnlySpan<char> error)
@@ -109,5 +113,5 @@ internal sealed partial class RoutingLog
     }
 
     sealed record RouteEvent(string Target, string Protocol, string Route, string Rule, string Value, string Outcome,
-        string Policy, string? ErrorCategory);
+        string Policy, string? ErrorCategory, ushort? DestinationPort);
 }
