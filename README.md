@@ -88,6 +88,10 @@ ikerRule 由独立的 [公开共享配置](https://github.com/wyixiang/ikerRule/
 .\PersonalTunnel.Cli.exe logs merge --dir '\\server\iker-audit' --days 7
 ```
 
+Windows 在 ikerRule 模式下读取 Mihomo 的连接字节计数，按目标域名汇总，缺少域名时使用公网 IP。测速和内网目标不进入排行。`logs export` 和 `logs merge` 的 `logSummary.traffic` 返回用量前十的目标、上下行字节和直连与代理的分布。跨设备合并后再求排名，旧版摘要仍可合并路由记录。
+
+流量数据从新版启动后开始积累。采样间隙内结束的短连接可能缺少目标归属。摘要同时记录采样期间的内核总字节数、已归属字节数和差额，供每周审核判断覆盖程度。每台机器的流量日志保留最近 14 天。
+
 Windows 的探测地址和超时可按机器编辑 `%LOCALAPPDATA%\PersonalTunnel\node-check.json`。下方是默认值。单次节点延迟探测超时可设置为 1000 至 8000 ms。健康检测地址必须是无账户信息的 HTTPS 网址，且探测成功时返回 HTTP 204。
 
 ```json

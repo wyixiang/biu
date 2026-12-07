@@ -603,6 +603,7 @@ internal sealed class TunnelController : IDisposable
         if (request is null || string.IsNullOrWhiteSpace(request.Directory) || request.Days is < 1 or > 14)
             throw new TunnelException("请指定日志摘要目录和 1–14 天的时间范围。");
 
+        if (command == "logs-export") session?.FlushTrafficAudit();
         var summary = await Task.Run(() => command == "logs-export"
             ? JsonSerializer.SerializeToElement(RouteLogExchange.Export(request.Directory, request.Days), CommandProtocol.Json)
             : JsonSerializer.SerializeToElement(RouteLogExchange.Merge(request.Directory, request.Days), CommandProtocol.Json));

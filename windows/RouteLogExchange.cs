@@ -7,10 +7,10 @@ using System.Text.Json;
 
 namespace PersonalTunnel;
 
-internal sealed record RouteLogExport(string FilePath, int DaysWithData, int Rows, long Samples);
+internal sealed record RouteLogExport(string FilePath, int DaysWithData, int Rows, long Samples, TrafficReport Traffic);
 internal sealed record RouteLogMergedRow(string Target, string Rule, string Route, string Outcome,
     long Samples, int Machines, int DaysSeen);
-internal sealed record RouteLogMerge(int Machines, long Samples, RouteLogMergedRow[] Rows, int IgnoredFiles);
+internal sealed record RouteLogMerge(int Machines, long Samples, RouteLogMergedRow[] Rows, int IgnoredFiles, TrafficReport Traffic);
 
 internal static class RouteLogExchange
 {
@@ -48,7 +48,7 @@ internal static class RouteLogExchange
         string? Outcome, string? Value, string? Policy);
     sealed record Observation(string Target, string Rule, string Route, string Outcome);
     sealed record SummaryRow(DateOnly Day, string Target, string Rule, string Route, string Outcome, int Samples);
-    sealed record MachineSummary(int Version, string MachineId, SummaryRow[] Rows);
+    sealed record MachineSummary(int Version, string MachineId, SummaryRow[] Rows, TrafficDay[]? Traffic = null);
     readonly record struct Aggregate(long Samples, int Machines, uint Days);
 
     public static RouteLogExport Export(string outputDirectory, int days)
@@ -92,6 +92,9 @@ internal static class RouteLogExchange
                 item.Key.Observation.Route, item.Key.Observation.Outcome, item.Value))
             .ToArray();
         var directory = Path.GetFullPath(outputDirectory);
+        var trafficDays = TrafficLogExchange.Read(firstDay, today);
+        var traffic = new TrafficLogExchange(firstDay, today);
+        traffic.AddMachine(trafficDays);
         Directory.CreateDirectory(directory);
         var output = Path.Combine(directory, FilePrefix + machineId + ".json");
         var temporary = output + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -99,19 +102,20 @@ internal static class RouteLogExchange
         {
             using (var stream = File.Create(temporary))
             {
-                JsonSerializer.Serialize(stream, new MachineSummary(FormatVersion, machineId, rows), CommandProtocol.Json);
+                JsonSerializer.Serialize(stream, new MachineSummary(FormatVersion, machineId, rows, trafficDays), CommandProtocol.Json);
                 if (stream.Length > MaxSummaryBytes) throw new TunnelException("路由摘要超过大小上限，请缩小导出天数。");
             }
             Publish(temporary, output);
         }
         finally { File.Delete(temporary); }
-        return new(output, rows.Select(row => row.Day).Distinct().Count(), rows.Length, rows.Sum(row => (long)row.Samples));
+        return new(output, rows.Select(row => row.Day).Distinct().Count(), rows.Length, rows.Sum(row => (long)row.Samples), traffic.Report());
     }
 
     public static RouteLogMerge Merge(string inputDirectory, int days)
     {
         var (firstDay, today) = Window(days);
         var counts = new Dictionary<Observation, Aggregate>();
+        var traffic = new TrafficLogExchange(firstDay, today);
         int machines = 0, ignored = 0;
         long inputBytes = 0;
         foreach (var file in Directory.EnumerateFiles(inputDirectory, FilePrefix + "*.json").Order(StringComparer.Ordinal))
@@ -132,6 +136,7 @@ internal static class RouteLogExchange
                 var summary = JsonSerializer.Deserialize<MachineSummary>(stream, CommandProtocol.Json);
                 machineCounts = summary?.Version == FormatVersion && summary.MachineId == suffix
                     ? Collect(summary.Rows, firstDay, today) : null;
+                if (machineCounts is not null) traffic.AddMachine(summary!.Traffic);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
             {
@@ -162,7 +167,7 @@ internal static class RouteLogExchange
             .ThenBy(row => row.Route, StringComparer.Ordinal)
             .ThenBy(row => row.Outcome, StringComparer.Ordinal)
             .ToArray();
-        return new(machines, rows.Sum(row => row.Samples), rows, ignored);
+        return new(machines, rows.Sum(row => row.Samples), rows, ignored, traffic.Report());
     }
 
     static Dictionary<Observation, Aggregate>? Collect(SummaryRow[]? rows, DateOnly firstDay, DateOnly today)
@@ -184,7 +189,7 @@ internal static class RouteLogExchange
         return counts;
     }
 
-    static bool IsPrivateMatch(string? rule, string? value)
+    internal static bool IsPrivateMatch(string? rule, string? value)
     {
         if (value is null) return false;
         if (string.Equals(rule, "GeoIP", StringComparison.OrdinalIgnoreCase) ||
@@ -206,7 +211,7 @@ internal static class RouteLogExchange
         return host is null ? null : new(host, rule.ToUpperInvariant(), route, outcome);
     }
 
-    static string? PublicHost(string raw)
+    internal static string? PublicHost(string raw)
     {
         if (raw.Length > 254 || raw.Contains('%')) return null;
         var target = raw.TrimEnd('.').ToLowerInvariant();
@@ -242,7 +247,7 @@ internal static class RouteLogExchange
         return (today.AddDays(1 - days), today);
     }
 
-    static FileStream OpenRead(string file, int limit)
+    internal static FileStream OpenRead(string file, int limit)
     {
         var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         if (stream.Length <= limit) return stream;

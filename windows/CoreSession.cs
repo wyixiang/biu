@@ -23,6 +23,8 @@ internal sealed class CoreSession : IDisposable
     const string ReportProvider = "manual-latency";
     const int MaxReportDownloads = 4;
     const string ProbeUser = "probe";
+    const string ProbeInbound = "personal-tunnel-probe";
+    const string ReportInboundPrefix = "personal-tunnel-report";
     // Some providers encode account notices as placeholder proxies in the subscription.
     internal const string ProviderNotice = @"^(剩余流量\s*[:：]|距离下次重置剩余\s*[:：]|套餐到期\s*[:：]|官网\s*[:：]?\s*[a-zA-Z0-9-]+\.)";
     public const string Agent = "Clash.Meta/1.19.34";
@@ -41,6 +43,7 @@ internal sealed class CoreSession : IDisposable
     };
     readonly KillOnCloseJob job;
     readonly CancellationTokenSource logReader = new();
+    readonly TrafficAudit trafficAudit = new(RoutingLog.DirectoryPath);
     Process? process;
     bool ownsCore = true;
     public int ProxyPort { get; private set; }
@@ -277,8 +280,45 @@ internal sealed class CoreSession : IDisposable
 
     void StartConnectionLogging()
     {
-        _ = MonitorRoutingLog(logReader.Token);
-        _ = new WebConnectionMonitor().Run(api, () => logPolicy, logReader.Token);
+        var token = logReader.Token;
+        _ = MonitorRoutingLog(token);
+        _ = new WebConnectionMonitor().Run(api, () => logPolicy, token);
+        _ = Task.Run(() => MonitorTrafficAudit(token), token);
+    }
+
+    internal void FlushTrafficAudit() => trafficAudit.Flush();
+
+    internal static bool IsProbeInbound(string? name) =>
+        name == ProbeInbound || name?.StartsWith(ReportInboundPrefix, StringComparison.Ordinal) == true;
+
+    async Task MonitorTrafficAudit(CancellationToken token)
+    {
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false })
+        {
+            BaseAddress = api.BaseAddress,
+            Timeout = TimeSpan.FromSeconds(3),
+            MaxResponseContentBufferSize = TrafficAudit.MaxDailyBytes
+        };
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secret);
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        try
+        {
+            do
+            {
+                string policy = logPolicy;
+                try
+                {
+                    using var response = await client.GetAsync("connections", token);
+                    response.EnsureSuccessStatusCode();
+                    using var snapshot = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(token), cancellationToken: token);
+                    trafficAudit.Capture(snapshot.RootElement, DateTimeOffset.UtcNow, policy == "ikerRule" && logPolicy == policy);
+                }
+                catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException ||
+                    (ex is OperationCanceledException && !token.IsCancellationRequested)) { }
+            }
+            while (await timer.WaitForNextTickAsync(token));
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
     }
 
     async Task MonitorRoutingLog(CancellationToken token)
@@ -601,12 +641,12 @@ internal sealed class CoreSession : IDisposable
         if (!auxiliary)
         {
             groups.Add(new { name = ProbeGroup, type = "select", use = new[] { MainProvider }, hidden = true });
-            var listeners = new List<object> { ProbeListener("personal-tunnel-probe", ProbeGroup, probePort, probePassword) };
+            var listeners = new List<object> { ProbeListener(ProbeInbound, ProbeGroup, probePort, probePassword) };
             for (int slot = 0; slot < reportPorts.Length; slot++)
             {
                 string selector = ReportSelector(slot);
                 groups.Add(new { name = selector, type = "select", use = new[] { ReportProvider }, hidden = true });
-                listeners.Add(ProbeListener($"personal-tunnel-report-{slot + 1}", selector, reportPorts[slot], reportPassword));
+                listeners.Add(ProbeListener($"{ReportInboundPrefix}-{slot + 1}", selector, reportPorts[slot], reportPassword));
             }
             config["listeners"] = listeners;
             LoadedIkerRules = RoutingRules.ApplySwitchable(config);
@@ -637,6 +677,7 @@ internal sealed class CoreSession : IDisposable
     public void Dispose()
     {
         logReader.Cancel();
+        trafficAudit.Dispose();
         logReader.Dispose();
         job.Dispose();
         if (ownsCore && process is { HasExited: false })
