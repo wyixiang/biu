@@ -14,6 +14,7 @@ internal sealed class TunnelController : IDisposable
     SystemProxy? systemProxy;
     bool manageProxy;
     readonly NodeOptimizer optimizer = new();
+    readonly NodeCheckSchedule schedule = new();
     readonly NodeFailureTracker failures = new();
     readonly TunnelDiagnostics diagnostics = TunnelDiagnostics.Local;
     string? activeSubscription;
@@ -24,11 +25,11 @@ internal sealed class TunnelController : IDisposable
     internal string[]? LoadedIkerRules => session?.LoadedIkerRules;
     readonly LatencyReportRunner latencyReports = new();
     CancellationTokenSource? nodeProbe;
+    NodeCheckKind? runningNodeCheck;
     CancellationTokenSource? trafficReader;
     string? automaticMember;
     DateTimeOffset nextMemberRead;
     bool readingMember;
-    DateTimeOffset nextNodeCheck;
     DateTimeOffset nextPathCheck;
     Guid? manualPathRound;
     DateTimeOffset? lastNodeCheck;
@@ -53,13 +54,15 @@ internal sealed class TunnelController : IDisposable
         {
             bool loaded = File.Exists(CoreSession.Provider) || File.Exists(CoreSession.PendingProvider);
             bool connected = session?.Active == true;
+            bool scheduled = connected && routingMode != "direct";
             return new(loaded, connected, connected ? mode : null, connected ? selectedNode : null,
                 connected ? nodes : [], connected ? session?.ProxyPort : null, Busy,
                 RoutingLog.DirectoryPath, RoutingRules.OverridePath, optimizer.Region,
                 connected && routingMode != "direct" && activeNode != CoreSession.Blocked
                     ? (activeNode == CoreSession.Automatic ? automaticMember : activeNode) : null,
                 lastNodeCheck, nodeQuality, DownloadBytesPerSecond, UploadBytesPerSecond, quota, routingMode, profileInfo,
-                connected && routingMode != "direct" ? nextNodeCheck : null, nodeProbe is not null, healthUpdateNotice);
+                scheduled ? schedule.NextCheck : null, runningNodeCheck is not null, healthUpdateNotice,
+                scheduled ? schedule.NextTop : null, scheduled ? schedule.NextFull : null);
         }
     }
     public bool Busy { get; private set; }
@@ -104,7 +107,8 @@ internal sealed class TunnelController : IDisposable
             latencyReports.Cancel("biu 正在退出，测速已取消。");
             diagnostics.Write("handoff_started", new { handoffId = id, mode, routingMode, current.ProxyPort });
             var snapshot = new HeldTunnel(TunnelHandoff.Version, id, current.Snapshot(), mode!,
-                routingMode, selectedNode, Quota.SourceId(activeSubscription));
+                routingMode, selectedNode, Quota.SourceId(activeSubscription), schedule.NextTop, schedule.NextFull,
+                schedule.NextRecovery);
             stage = "wait_for_helper";
             await TunnelHandoff.Hold(snapshot);
             current.ReleaseToHelper();
@@ -132,8 +136,9 @@ internal sealed class TunnelController : IDisposable
         mode = held.Mode;
         routingMode = held.RoutingMode;
         activeSubscription = Quota.SourceId(Subscription) == held.SubscriptionId ? Subscription : null;
-        nextNodeCheck = DateTimeOffset.Now.AddMinutes(1);
-        nextPathCheck = DateTimeOffset.Now + ActivePathCheckInterval;
+        var now = DateTimeOffset.Now;
+        schedule.Start(now, held.NextFull ?? now.AddMinutes(1), held.NextTop, held.NextRecovery);
+        nextPathCheck = now + ActivePathCheckInterval;
         Message = ConnectedMessage();
     }
 
@@ -175,7 +180,7 @@ internal sealed class TunnelController : IDisposable
         "select" when request.Argument is { } node => Run("正在切换节点…",
             () => Select(node), "切换节点失败。"),
         "delay" => Run("正在测速…", Delay, "测速失败或超时，请尝试其他节点。"),
-        "latency-start" when request.Argument is null or "any" or "japan" or "us" =>
+        "latency-start" when request.Argument is null or "any" or "japan" or "us" or "top3" =>
             Task.FromResult(StartLatencyReport(request.Argument)),
         "latency-status" => Task.FromResult(Result(true, Report is null ? "还没有测速记录。" : "节点测速结果。") with { Report = Report }),
         "latency-cancel" => Task.FromResult(CancelLatencyReport()),
@@ -357,8 +362,9 @@ internal sealed class TunnelController : IDisposable
             selectedNode = node;
             activeNode = actual;
             _ = MonitorTraffic(candidate);
-            nextNodeCheck = DateTimeOffset.Now.AddSeconds(3);
-            nextPathCheck = DateTimeOffset.Now + ActivePathCheckInterval;
+            var now = DateTimeOffset.Now;
+            schedule.Start(now, now.AddSeconds(3));
+            nextPathCheck = now + ActivePathCheckInterval;
             diagnostics.Write("session_connected", new { mode, routingMode, node = TunnelDiagnostics.Node(actual),
                 candidate.ProxyPort, pendingProfileApplied = loadPending });
             return Result(true, ConnectedMessage());
@@ -419,7 +425,7 @@ internal sealed class TunnelController : IDisposable
         automaticMember = null;
         nodeQuality = [];
         lastNodeCheck = null;
-        nextNodeCheck = DateTimeOffset.Now.AddSeconds(3);
+        schedule.RecheckAt(DateTimeOffset.Now.AddSeconds(3));
         try { File.WriteAllText(CoreSession.Choice, node); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -468,30 +474,43 @@ internal sealed class TunnelController : IDisposable
         if (Busy) return Result(false, "正在执行其他操作，请稍后再试。");
         if (session is not { Active: true } current) return Result(false, "请先连接再测速。");
         bool automaticAtStart = selectedNode == CoreSession.Automatic;
-        string region = testRegion ?? (automaticAtStart ? optimizer.Region : "any");
-        var candidates = nodes.Where(name => name is not (CoreSession.Automatic or CoreSession.Blocked) &&
-            NodeOptimizer.MatchesRegion(name, region)).Distinct(StringComparer.Ordinal).ToArray();
+        bool topOnly = testRegion == "top3";
+        string region = topOnly ? optimizer.Region : testRegion ?? (automaticAtStart ? optimizer.Region : "any");
+        string? active = State.ActiveNode;
+        var candidates = topOnly ? optimizer.TopCandidates(nodes, NodeResults, active)
+            : nodes.Where(name => NodeOptimizer.MatchesRegion(name, region)).Distinct(StringComparer.Ordinal).ToArray();
         if (candidates.Length == 0) return Result(false, "当前范围内没有可测速的节点。");
         CancelNodeProbe();
         int version = profileVersion;
         var roundId = Guid.NewGuid();
         var settings = NodeCheckSettings.Load();
+        bool coversAll = region == "any" && !topOnly;
+        int downloadWorkers = coversAll ? current.ReportDownloadSlots : 1;
+        Action? restoreCountdown = null;
+        if (routingMode != "direct" && (topOnly || coversAll || region == optimizer.Region))
+        {
+            var previousTop = schedule.NextTop;
+            var previousFull = schedule.NextFull;
+            schedule.RestartForManual(DateTimeOffset.Now, coversAll);
+            restoreCountdown = () => schedule.RestoreRoutineChecks(previousTop, previousFull);
+        }
         diagnostics.Write("manual_report_started", new { roundId, region, routingMode, current.ProxyPort,
-            active = TunnelDiagnostics.Node(State.ActiveNode), nodes = candidates.Length });
-        latencyReports.Start(candidates, region, CaptureMeasurementNode(current),
+            active = TunnelDiagnostics.Node(active), nodes = candidates.Length, topOnly,
+            latencyWorkers = LatencyReportRunner.LatencyWorkers(region, topOnly), downloadWorkers });
+        latencyReports.Start(candidates, region, topOnly, downloadWorkers, CaptureMeasurementNode(current),
             node => current.ProbeLatency(node, default, manual: true, settings: settings),
-            async (node, token) => await NodeOptimizer.DownloadSpeed(await current.SelectReportProbe(node, token), token),
+            async (slot, node, token) => await NodeOptimizer.DownloadSpeed(await current.SelectReportProbe(slot, node, token), token),
             () => current == session && current.Active, CanRefreshActiveSubscription ? results =>
             {
                 if (session == current && profileVersion == version && CanRefreshActiveSubscription)
                     ObserveNodeHealth(results);
-            } : null, (samples, active) =>
+            } : null, (samples, measured) =>
             {
                 if (session != current || profileVersion != version) return;
-                string reason = automaticAtStart ? ObserveManualPerformance(samples, active, settings) : "manual_selection_kept";
+                string reason = automaticAtStart ? ObserveManualPerformance(samples, measured, settings) : "manual_selection_kept";
                 if (reason == "active_path_recheck") manualPathRound = roundId;
-                LogNodeRound(roundId, "manual_report", active, samples, reason, null);
-            });
+                LogNodeRound(roundId, "manual_report", measured, samples, reason, null);
+            }, restoreCountdown);
         return Result(true, $"正在测试 {candidates.Length} 个节点。") with { Report = Report };
     }
 
@@ -571,7 +590,6 @@ internal sealed class TunnelController : IDisposable
     public void CheckCore()
     {
         ScheduleTick?.Invoke();
-        if (Subscription.Length != 0 && DateTimeOffset.Now >= nextQuotaCheck && !Busy) _ = RefreshQuota();
         if (Busy) return;
         if (session is { Active: false })
         {
@@ -581,23 +599,27 @@ internal sealed class TunnelController : IDisposable
             Changed?.Invoke();
         }
         var now = DateTimeOffset.Now;
+        if (Subscription.Length != 0 && now >= nextQuotaCheck) _ = RefreshQuota();
         if (routingMode != "direct" && session is { Active: true } current && activeNode is { } currentNode)
         {
             if (currentNode == CoreSession.Automatic && !readingMember && now >= nextMemberRead)
                 _ = ReadAutomaticMember(current);
             if (!latencyReports.IsRunning && nodeProbe is null)
             {
+                var due = schedule.Due(now);
                 if (selectedNode == CoreSession.Automatic && currentNode != CoreSession.Blocked && now >= nextPathCheck &&
-                    (manualPathRound.HasValue || now < nextNodeCheck))
+                    (manualPathRound.HasValue || due is null))
                 {
-                    _ = OptimizeNodes(current, currentNode, checkActivePath: true);
+                    _ = OptimizeNodes(current, currentNode, NodeCheckKind.Path);
                     return;
                 }
-                if (now >= nextNodeCheck) { _ = OptimizeNodes(current, currentNode); return; }
+                if (due is { } kind) { _ = OptimizeNodes(current, currentNode, kind); return; }
             }
         }
-        if (CanRefreshActiveSubscription && !awaitingSubscriptionRecovery && session is { Active: true } && !latencyReports.IsRunning &&
-            nodeProbe is null && failures.Pending && failures.TryBegin(now)) _ = RefreshAfterNodeFailure();
+        if (nodeProbe is not null || latencyReports.IsRunning) return;
+        if (CanRefreshActiveSubscription && !awaitingSubscriptionRecovery && session is { Active: true } &&
+            failures.Pending && failures.TryBegin(now))
+            _ = RefreshAfterNodeFailure();
     }
 
     async Task ReadAutomaticMember(CoreSession current)
@@ -652,7 +674,8 @@ internal sealed class TunnelController : IDisposable
         {
             string previous = optimizer.Region;
             string? previousNode = State.ActiveNode;
-            if (selectedNode == CoreSession.Automatic) latencyReports.Cancel("自动选择地区已更改，测速已取消。");
+            if (selectedNode == CoreSession.Automatic || Report is { Status: "running", TopOnly: true })
+                latencyReports.Cancel("自动选择地区已更改，测速已取消。");
             CancelNodeProbe();
             if (selectedNode == CoreSession.Automatic && session is { Active: true } current)
             {
@@ -677,7 +700,7 @@ internal sealed class TunnelController : IDisposable
             awaitingSubscriptionRecovery = false;
             nodeQuality = [];
             lastNodeCheck = null;
-            nextNodeCheck = DateTimeOffset.Now;
+            schedule.RecheckAt(DateTimeOffset.Now);
             diagnostics.Write("region_changed", new { previous, current = region, previousNode = TunnelDiagnostics.Node(previousNode),
                 currentNode = TunnelDiagnostics.Node(State.ActiveNode), selection = TunnelDiagnostics.Node(selectedNode) });
         }
@@ -685,14 +708,21 @@ internal sealed class TunnelController : IDisposable
             : $"自动选择地区 · {NodeOptimizer.RegionName(region)}");
     }
 
-    async Task OptimizeNodes(CoreSession current, string currentNode, bool checkActivePath = false)
+    async Task OptimizeNodes(CoreSession current, string currentNode, NodeCheckKind kind)
     {
+        bool checkActivePath = kind == NodeCheckKind.Path;
         using var pending = new CancellationTokenSource();
         nodeProbe = pending;
         var roundId = Guid.NewGuid();
         Guid? promptedBy = checkActivePath ? manualPathRound : null;
         if (checkActivePath) manualPathRound = null;
-        string trigger = promptedBy.HasValue ? "manual_report_recheck" : checkActivePath ? "active_path_check" : "scheduled";
+        string trigger = kind switch
+        {
+            NodeCheckKind.Top => "scheduled_top3",
+            NodeCheckKind.Full => "scheduled_full",
+            NodeCheckKind.Path => promptedBy.HasValue ? "manual_report_recheck" : "active_path_check",
+            _ => "recovery_recheck"
+        };
         try
         {
             bool automatic = selectedNode == CoreSession.Automatic;
@@ -721,21 +751,30 @@ internal sealed class TunnelController : IDisposable
                 if (second.Passed) return;
                 nextPathCheck = DateTimeOffset.Now.AddMinutes(1);
             }
-            var samples = automatic
-                ? await optimizer.Measure(current, nodes, measuredMember, pending.Token, confirmFailures: confirm, settings: settings)
-                : await optimizer.Measure(current, [currentNode], measuredMember, pending.Token,
-                    restrictRegion: false, confirmFailures: confirm, settings: settings);
+            pending.Token.ThrowIfCancellationRequested();
+            runningNodeCheck = kind;
+            string[] candidates = kind switch
+            {
+                NodeCheckKind.Top => optimizer.TopCandidates(nodes, NodeResults, measuredMember),
+                NodeCheckKind.Full => nodes,
+                _ => automatic ? nodes : [currentNode]
+            };
+            var samples = await optimizer.Measure(current, candidates, measuredMember, pending.Token,
+                restrictRegion: automatic && (kind is NodeCheckKind.Recovery or NodeCheckKind.Path),
+                confirmFailures: confirm, settings: settings, measureAllSpeeds: kind == NodeCheckKind.Top,
+                latencyWorkers: kind == NodeCheckKind.Full ? LatencyReportRunner.LatencyWorkers("any") : 4);
             if (pending.IsCancellationRequested || session != current || !current.Active || activeNode != currentNode)
                 return;
             if (checkActivePath && !StillChecking(current, currentNode, measuredMember)) return;
             if (Busy)
             {
-                nextNodeCheck = DateTimeOffset.Now.AddMinutes(1);
+                schedule.Retry(kind, DateTimeOffset.Now.AddMinutes(1));
                 LogNodeRound(roundId, trigger, measuredMember, samples, "deferred_busy", null);
                 return;
             }
 
             var now = DateTimeOffset.Now;
+            schedule.Complete(kind, now);
             bool sameSubscription = confirm && version == profileVersion;
             if (sameSubscription)
                 ObserveNodeHealth(samples.Select(s => (s.Name, s.LatencyMs.HasValue, !s.LatencyMs.HasValue)).ToArray());
@@ -745,11 +784,18 @@ internal sealed class TunnelController : IDisposable
             Changed?.Invoke();
             if (!automatic)
             {
-                nextNodeCheck = now + settings.NormalInterval;
                 LogNodeRound(roundId, trigger, measuredMember, samples, "manual_selection_kept", null);
                 return;
             }
-            bool noReachableNodes = sameSubscription && samples.All(sample => sample.LatencyMs is null);
+            var pool = samples.Where(sample => optimizer.Matches(sample.Name)).ToArray();
+            bool noReachableNodes = pool.All(sample => sample.LatencyMs is null);
+            if (kind == NodeCheckKind.Top && noReachableNodes)
+            {
+                schedule.RecheckAt(now);
+                LogNodeRound(roundId, trigger, measuredMember, samples, "confirm_full_region", null);
+                return;
+            }
+            noReachableNodes &= sameSubscription;
             bool outageConfirmed = optimizer.ConfirmPoolOutage(noReachableNodes,
                 currentNode == CoreSession.Blocked || samples.Length == 0);
             if (outageConfirmed && await TryRecoverSubscription(current, now, roundId))
@@ -758,21 +804,22 @@ internal sealed class TunnelController : IDisposable
                 return;
             }
 
-            var decision = optimizer.Evaluate(samples, currentNode, now, settings, checkActivePath ? measuredMember : null);
+            var decision = optimizer.Evaluate(pool, currentNode, now, settings, checkActivePath ? measuredMember : null);
             if (checkActivePath && measuredMember is not null)
             {
                 var replacement = await VerifyReplacement(current, roundId, promptedBy, trigger, measuredMember,
-                    samples, decision.SwitchTo, pending.Token);
+                    pool, decision.SwitchTo, pending.Token);
                 pending.Token.ThrowIfCancellationRequested();
                 if (!StillChecking(current, currentNode, measuredMember) || version != profileVersion || Busy)
                 {
                     LogNodeRound(roundId, trigger, measuredMember, samples, "recovery_state_changed", null);
                     return;
                 }
-                decision = replacement is not null ? new(replacement, settings.NormalInterval, "active_transfer_failed")
+                decision = replacement is not null ? new(replacement, Reason: "active_transfer_failed")
                     : new(null, SubscriptionRecoveryInterval, "no_verified_replacement");
             }
-            nextNodeCheck = DateTimeOffset.Now + (noReachableNodes ? SubscriptionRecoveryInterval : decision.NextCheck);
+            if ((noReachableNodes ? SubscriptionRecoveryInterval : decision.RecheckAfter) is { } retry)
+                schedule.RecheckAt(DateTimeOffset.Now + retry);
             LogNodeRound(roundId, trigger, measuredMember, samples, decision.Reason, decision.SwitchTo);
             if (decision.SwitchTo is { } node)
             {
@@ -805,11 +852,18 @@ internal sealed class TunnelController : IDisposable
         {
             if (!pending.IsCancellationRequested)
             {
-                nextNodeCheck = DateTimeOffset.Now.AddMinutes(3);
+                schedule.Retry(kind, DateTimeOffset.Now.AddMinutes(3));
                 diagnostics.Write("node_check_failed", new { roundId, trigger, errorType = ex.GetType().Name });
             }
         }
-        finally { if (nodeProbe == pending) nodeProbe = null; }
+        finally
+        {
+            if (nodeProbe == pending)
+            {
+                nodeProbe = null;
+                runningNodeCheck = null;
+            }
+        }
     }
 
     bool StillChecking(CoreSession current, string selection, string? member) =>
@@ -848,6 +902,7 @@ internal sealed class TunnelController : IDisposable
         manualPathRound = null;
         var previous = nodeProbe;
         nodeProbe = null;
+        runningNodeCheck = null;
         previous?.Cancel();
     }
 
@@ -881,10 +936,10 @@ internal sealed class TunnelController : IDisposable
                 nodeQuality = [];
                 lastNodeCheck = null;
                 awaitingSubscriptionRecovery = true;
-                nextNodeCheck = DateTimeOffset.Now;
+                schedule.RecheckAt(DateTimeOffset.Now);
                 return Result(true, "已在线加载新订阅，将重新检测当前选区");
             }, "在线恢复失败，将继续检测当前选区");
-            if (!result.Ok) nextNodeCheck = DateTimeOffset.Now + SubscriptionRecoveryInterval;
+            if (!result.Ok) schedule.RecheckAt(DateTimeOffset.Now + SubscriptionRecoveryInterval);
             diagnostics.Write("subscription_recovery", new { roundId, region = optimizer.Region, downloaded = download,
                 outcome = result.Ok ? "applied" : "failed", nodes = nodes.Length, proxyPaused = activeNode == CoreSession.Blocked });
             RecordSubscriptionEvent($"当前选区无可用节点 · {result.Message}");
@@ -919,7 +974,7 @@ internal sealed class TunnelController : IDisposable
         if (optimizer.ObserveManualRound(samples, activeAtStart, now, settings))
         {
             var check = now.AddMinutes(3);
-            if (check < nextNodeCheck) nextNodeCheck = check;
+            schedule.RecheckAt(check);
             Message = "当前节点延迟和速度均明显落后，已安排提前复测。";
             Changed?.Invoke();
             return "confirm_performance_drop";
@@ -971,10 +1026,23 @@ internal sealed class TunnelController : IDisposable
     {
         if (session?.Active != true) return "连接后开始自动测速";
         if (routingMode == "direct") return "直连期间暂停自动测速";
-        if (nodeProbe is not null) return "自动测速中";
-        int seconds = (int)Math.Max(0, Math.Ceiling((nextNodeCheck - DateTimeOffset.Now).TotalSeconds));
-        return seconds > 0 ? $"下次自动测速  {seconds / 60:D2}:{seconds % 60:D2}" :
-            latencyReports.IsRunning ? "手动测试结束后自动测速" : "即将自动测速";
+        if (runningNodeCheck is { } kind) return kind switch
+        {
+            NodeCheckKind.Top => "正在测试前 3 节点",
+            NodeCheckKind.Full => "正在测试全部节点",
+            _ => "正在复测节点"
+        };
+        var now = DateTimeOffset.Now;
+        if (schedule.NextCheck <= now) return latencyReports.IsRunning ? "手动测试结束后自动测速" : "即将自动测速";
+        string plan = $"前 3 节点 {Remaining(schedule.NextTop, now)}  ·  全部节点 {Remaining(schedule.NextFull, now)}";
+        return schedule.NextRecovery == schedule.NextCheck
+            ? $"{plan}  ·  提前复测 {Remaining(schedule.NextCheck, now)}" : plan;
+    }
+
+    static string Remaining(DateTimeOffset next, DateTimeOffset now)
+    {
+        int seconds = (int)Math.Max(0, Math.Ceiling((next - now).TotalSeconds));
+        return $"{seconds / 60:D2}:{seconds % 60:D2}";
     }
 
     void Stop()

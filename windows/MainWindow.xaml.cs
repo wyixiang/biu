@@ -1,7 +1,5 @@
-using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Windows;
-using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -12,13 +10,11 @@ namespace PersonalTunnel;
 
 public partial class MainWindow : Window
 {
-    enum PanelView { Dashboard, Nodes, Subscription, Latency, Rules }
+    enum PanelView { Dashboard, Nodes, Subscription, Rules }
     readonly TunnelController controller;
     readonly DispatcherTimer quotaMidnight = new(DispatcherPriority.Background);
-    bool populating, refreshingQuota, sortingNodes, showingAllNodes;
+    bool populating, refreshingQuota;
     PanelView currentPage;
-    string? pickerRegion;
-    readonly ObservableCollection<NodeRow> displayedNodes = [];
     string? displayedPolicy;
     string[]? displayedIkerRules;
     string? lastControllerMessage;
@@ -27,8 +23,7 @@ public partial class MainWindow : Window
     {
         this.controller = controller;
         InitializeComponent();
-        Nodes.ItemsSource = displayedNodes;
-        LatencyView.Attach(controller, RefreshLatency);
+        NodePanel.Attach(controller);
         Height = Math.Min(Height, SystemParameters.WorkArea.Height);
         Modes.SelectedIndex = useTun ? 1 : 0;
         Subscription.TextChanged += (_, _) => RefreshEntry();
@@ -73,8 +68,7 @@ public partial class MainWindow : Window
         AccountPage.Visibility = ShowIf(currentPage == PanelView.Subscription);
         PageScroll.Visibility = ShowIf(currentPage is PanelView.Dashboard or PanelView.Subscription);
         BackToDashboard.Visibility = ShowIf(currentPage != PanelView.Dashboard);
-        NodePicker.Visibility = ShowIf(currentPage == PanelView.Nodes);
-        LatencyView.Visibility = ShowIf(currentPage == PanelView.Latency);
+        NodePanel.Visibility = ShowIf(currentPage == PanelView.Nodes);
         RulesView.Visibility = ShowIf(currentPage == PanelView.Rules);
         if (currentPage == PanelView.Rules && (displayedPolicy != state.RoutingMode || displayedIkerRules != controller.LoadedIkerRules))
         {
@@ -82,7 +76,6 @@ public partial class MainWindow : Window
             displayedIkerRules = controller.LoadedIkerRules;
             RulesView.Open(state.RoutingMode, displayedIkerRules);
         }
-        LatencyPageButton.Visibility = ShowIf(state.ProfileLoaded || controller.Report is not null);
         ManageProfile.Content = state.ProfileLoaded ? "管理订阅" : "添加订阅";
         ManageProfile.IsEnabled = idle;
 
@@ -108,7 +101,6 @@ public partial class MainWindow : Window
         if (!state.Connected) LiveTrend.Clear();
         UpdateTraffic();
         RefreshLatency();
-        RefreshCountdown();
 
         populating = true;
         try
@@ -125,9 +117,6 @@ public partial class MainWindow : Window
 
             SelectedNodeLabel.Text = direct ? "直连" : state.SelectedNode is not null and not CoreSession.Automatic
                 ? state.SelectedNode : $"自动选择 · {AutoRegionLabel(state.AutoRegion)}";
-            RegionRow.Visibility = ShowIf(!direct);
-            Region.IsEnabled = idle;
-            Region.SelectedValue = state.AutoRegion;
         }
         finally { populating = false; }
 
@@ -279,20 +268,17 @@ public partial class MainWindow : Window
     }
 
     void ManageProfileClick(object sender, RoutedEventArgs args) => ShowPage(PanelView.Subscription);
-    void OpenNodePickerClick(object sender, RoutedEventArgs args) => ShowPage(PanelView.Nodes);
+    void OpenNodesClick(object sender, RoutedEventArgs args) => OpenNodesPage();
 
     void FocusPage()
     {
         switch (currentPage)
         {
-            case PanelView.Nodes when NodeSearch.IsVisible:
-                NodeSearch.Focus();
+            case PanelView.Nodes:
+                NodePanel.FocusSearch();
                 break;
             case PanelView.Subscription:
                 Subscription.Focus();
-                break;
-            case PanelView.Latency:
-                LatencyView.FocusAction();
                 break;
             case PanelView.Dashboard:
                 Power.Focus();
@@ -303,8 +289,7 @@ public partial class MainWindow : Window
         }
     }
 
-    internal void OpenLatencyPage() => ShowPage(PanelView.Latency);
-    void OpenLatencyClick(object sender, RoutedEventArgs args) => OpenLatencyPage();
+    internal void OpenNodesPage() => ShowPage(PanelView.Nodes);
     internal void OpenRulesPage() => ShowPage(PanelView.Rules);
     void OpenRulesClick(object sender, RoutedEventArgs args) => OpenRulesPage();
     void BackToDashboardClick(object sender, RoutedEventArgs args) => ShowPage(PanelView.Dashboard);
@@ -312,7 +297,6 @@ public partial class MainWindow : Window
     void ShowPage(PanelView page)
     {
         currentPage = page;
-        if (page == PanelView.Nodes) showingAllNodes = false;
         if (page == PanelView.Rules) displayedPolicy = null;
         ShowFeedback("");
         PageScroll.ScrollToTop();
@@ -323,8 +307,8 @@ public partial class MainWindow : Window
     void RefreshLatency()
     {
         RefreshQuality(controller.State);
-        if (currentPage == PanelView.Latency) LatencyView.Render();
-        else if (currentPage == PanelView.Nodes) RefreshNodePicker();
+        if (currentPage == PanelView.Nodes) NodePanel.Render();
+        RefreshCountdown();
     }
 
     static string AutoRegionLabel(string region) => region switch
@@ -334,115 +318,12 @@ public partial class MainWindow : Window
         _ => "全部地区"
     };
 
-    string PickerTestRegion(TunnelState state) => showingAllNodes ? "any" : state.AutoRegion;
-
-    void RefreshNodePicker()
-    {
-        var state = controller.State;
-        bool direct = state.RoutingMode == "direct";
-        bool available = state.Connected && !direct;
-        if (pickerRegion != state.AutoRegion)
-        {
-            pickerRegion = state.AutoRegion;
-            showingAllNodes = false;
-        }
-        bool limited = state.AutoRegion != "any";
-        string testRegion = PickerTestRegion(state);
-        bool filtered = testRegion != "any";
-        var region = NodeOptimizer.RegionName(state.AutoRegion);
-        var candidatesInRegion = state.Nodes.Count(name => NodeOptimizer.MatchesRegion(name, state.AutoRegion));
-        NodeRegionSummary.Text = !available || !limited ? "" : filtered
-            ? candidatesInRegion == 0 ? $"暂无{region}节点" : $"{candidatesInRegion} 个{region}节点"
-            : $"全部 {state.Nodes.Count(name => NodeOptimizer.MatchesRegion(name, "any"))} 个节点";
-        ToggleNodeRegion.Visibility = ShowIf(available && limited);
-        ToggleNodeRegion.Content = filtered ? "显示全部" : $"只看{region}";
-        NodeFilter.Visibility = ShowIf(available);
-        NodeColumns.Visibility = ShowIf(available);
-        Nodes.IsEnabled = available && !state.Busy;
-        var report = controller.Report;
-        bool running = report?.Status == "running";
-        TestPickerNodes.Visibility = ShowIf(available || running);
-        TestPickerNodes.IsEnabled = running || (available && !state.Busy &&
-            state.Nodes.Any(name => NodeOptimizer.MatchesRegion(name, testRegion)));
-        TestPickerNodes.Content = running ? "停止测速" : "开始测速";
-        TestPickerNodes.ToolTip = running ? null : $"测试{NodeOptimizer.RegionName(testRegion)}的节点";
-        NodeTestStatus.Text = report?.Status switch
-        {
-            "running" => $"{NodeOptimizer.RegionName(report.Region)} · 延迟已测 {report.Rows.Count(row => row.TestedAt.HasValue)}/{report.Rows.Length}",
-            "completed" => $"{NodeOptimizer.RegionName(report.Region)} · 测速完成 {report.FinishedAt?.ToLocalTime():HH:mm}",
-            "cancelled" => "测速已停止",
-            "failed" => "测速中断",
-            _ => ""
-        };
-        NodeTestStatus.Visibility = ShowIf(available && NodeTestStatus.Text.Length > 0);
-        NodeSort.Content = sortingNodes ? "恢复默认顺序" : "按延迟排序";
-        string query = NodeSearch.Text.Trim();
-        NodeSearchHint.Visibility = ShowIf(NodeSearch.Text.Length == 0);
-
-        NodeRow[] rows = [];
-        if (available)
-        {
-            var latest = controller.NodeResults;
-            var progress = running ? report?.Rows.ToLookup(row => row.Name) : null;
-            var candidates = state.Nodes.Where(name => name == CoreSession.Automatic ||
-                NodeOptimizer.MatchesRegion(name, testRegion)).Select(name =>
-            {
-                bool auto = name == CoreSession.Automatic;
-                string label = auto ? "自动选择" : name;
-                bool active = name == state.ActiveNode;
-                string badge = active ? "当前使用" : name == state.SelectedNode ? "已选择" : "";
-                var sample = latest.GetValueOrDefault(name) ?? progress?[name].FirstOrDefault();
-                string latency = auto ? "" : sample is null ? "未测" : TunnelMetrics.NodeDelay(sample);
-                string speed = auto ? "" : TunnelMetrics.NodeBandwidth(sample?.DownloadMbps, sample?.SpeedStatus);
-                return new NodeRow(name, label, badge, active, sample?.LatencyMs, latency, speed);
-            }).Where(row => row.Label.Contains(query, StringComparison.OrdinalIgnoreCase));
-            var ordered = candidates.OrderBy(row => row.Name != CoreSession.Automatic);
-            rows = (sortingNodes ? ordered.ThenBy(row => row.Delay ?? int.MaxValue)
-                : ordered.ThenBy(row => !row.Active)).ToArray();
-        }
-        for (int i = 0; i < rows.Length; i++)
-        {
-            if (i == displayedNodes.Count) displayedNodes.Add(rows[i]);
-            else if (displayedNodes[i] != rows[i]) displayedNodes[i] = rows[i];
-        }
-        while (displayedNodes.Count > rows.Length) displayedNodes.RemoveAt(displayedNodes.Count - 1);
-        NodeEmpty.Visibility = ShowIf(rows.Length == 0);
-        NodeEmpty.Text = direct ? "直连模式无需选择代理节点。" : !state.Connected ? "连接后可以选择节点。"
-            : query.Length > 0 && filtered ? "所选地区内没有匹配的节点。"
-            : query.Length > 0 ? "没有匹配的节点。" : "当前订阅没有可选节点。";
-    }
-
-    async void TestPickerNodesClick(object sender, RoutedEventArgs args)
-    {
-        ShowFeedback("");
-        var request = controller.Report?.Status == "running"
-            ? new CommandRequest("latency-cancel") : new CommandRequest("latency-start", PickerTestRegion(controller.State));
-        ShowResult(await controller.Execute(request));
-    }
-
-    void SearchNodesChanged(object sender, TextChangedEventArgs args)
-    {
-        if (currentPage == PanelView.Nodes) RefreshNodePicker();
-    }
-
-    void SortNodesClick(object sender, RoutedEventArgs args)
-    {
-        sortingNodes = !sortingNodes;
-        RefreshNodePicker();
-    }
-
-    void ToggleNodeRegionClick(object sender, RoutedEventArgs args)
-    {
-        showingAllNodes = !showingAllNodes;
-        RefreshNodePicker();
-    }
-
     void RefreshCountdown()
     {
         if (!IsVisible) return;
         string text = controller.CheckScheduleText();
         DashboardCountdown.Text = text;
-        if (currentPage == PanelView.Latency) LatencyView.SetCountdown(text);
+        if (currentPage == PanelView.Nodes) NodePanel.SetCountdown(text);
     }
 
     async void SubscriptionKeyDown(object sender, KeyEventArgs args)
@@ -506,20 +387,6 @@ public partial class MainWindow : Window
         ShowResult(await controller.Execute(new("connect", tun ? "tun" : "proxy")));
     }
 
-    async void ChooseNodeClick(object sender, RoutedEventArgs args)
-    {
-        if (sender is Button { Tag: string node })
-            ShowResult(await controller.Execute(new("select", node)));
-    }
-
-    async void RegionChanged(object sender, SelectionChangedEventArgs args)
-    {
-        if (populating || Region.SelectedValue is not string region) return;
-        var result = await controller.Execute(new("auto-region", region));
-        Refresh();
-        ShowResult(result);
-    }
-
     async void RoutePolicyChanged(object sender, RoutedEventArgs args)
     {
         if (populating || sender is not RadioButton { Tag: string mode } || controller.State.RoutingMode == mode) return;
@@ -535,10 +402,4 @@ public partial class MainWindow : Window
         if (!controller.Busy) Hide();
     }
 
-    sealed record NodeRow(string Name, string Label, string Badge, bool Active, int? Delay, string Latency, string Speed)
-    {
-        public bool Highlighted => Badge.Length > 0;
-        public string AccessibleName => Name == CoreSession.Automatic ? $"{Label} {Badge}".Trim()
-            : $"{Label} {Badge}，延迟 {Latency}，下载速度 {Speed}";
-    }
 }

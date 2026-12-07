@@ -21,6 +21,7 @@ internal sealed class CoreSession : IDisposable
     const string ProbeGroup = "PersonalTunnelProbe";
     const string ReportGroup = "PersonalTunnelReport";
     const string ReportProvider = "manual-latency";
+    const int MaxReportDownloads = 4;
     const string ProbeUser = "probe";
     // Some providers encode account notices as placeholder proxies in the subscription.
     internal const string ProviderNotice = @"^(剩余流量\s*[:：]|距离下次重置剩余\s*[:：]|套餐到期\s*[:：]|官网\s*[:：]?\s*[a-zA-Z0-9-]+\.)";
@@ -43,7 +44,9 @@ internal sealed class CoreSession : IDisposable
     Process? process;
     bool ownsCore = true;
     public int ProxyPort { get; private set; }
-    int apiPort, probePort, reportPort;
+    int apiPort, probePort;
+    int[] reportPorts = [];
+    public int ReportDownloadSlots => reportPorts.Length;
     public string[]? LoadedIkerRules { get; private set; }
     volatile string logPolicy = "switching";
     public bool Active => process is { HasExited: false };
@@ -59,7 +62,7 @@ internal sealed class CoreSession : IDisposable
         reportPassword = held.ReportPassword;
         ProxyPort = held.ProxyPort;
         probePort = held.ProbePort;
-        reportPort = held.ReportPort;
+        reportPorts = [held.ReportPort, .. (held.AdditionalReportPorts ?? [])];
         LoadedIkerRules = held.LoadedIkerRules;
         ConfigureApi(held.ApiPort);
     }
@@ -75,7 +78,7 @@ internal sealed class CoreSession : IDisposable
     {
         var current = process ?? throw new TunnelException("原来的 Mihomo 进程已经退出。");
         return new HeldCore(job.Id, current.Id, current.StartTime.ToUniversalTime().Ticks, ProxyPort, apiPort,
-            secret, probePort, probePassword, reportPort, reportPassword, LoadedIkerRules);
+            secret, probePort, probePassword, reportPorts[0], reportPassword, LoadedIkerRules, reportPorts[1..]);
     }
 
     public static async Task<(CoreSession Session, string[] Nodes, string ActiveNode)> Resume(HeldCore held, string policy)
@@ -198,13 +201,20 @@ internal sealed class CoreSession : IDisposable
         if (!File.Exists(provider)) throw new TunnelException("请先导入 ClashMeta 订阅。");
         Directory.CreateDirectory(Home);
         if (!auxiliary) RoutingRules.InstallGeoData();
-        ProxyPort = FreePort();
-        int controller;
-        do { controller = FreePort(); } while (controller == ProxyPort);
+        var ports = new HashSet<int>();
+        int AllocatePort()
+        {
+            int port;
+            do { port = FreePort(); } while (!ports.Add(port));
+            return port;
+        }
+        ProxyPort = AllocatePort();
+        int controller = AllocatePort();
         if (!auxiliary)
         {
-            do { probePort = FreePort(); } while (probePort == ProxyPort || probePort == controller);
-            do { reportPort = FreePort(); } while (reportPort == ProxyPort || reportPort == controller || reportPort == probePort);
+            probePort = AllocatePort();
+            reportPorts = new int[MaxReportDownloads];
+            for (int slot = 0; slot < reportPorts.Length; slot++) reportPorts[slot] = AllocatePort();
         }
         var path = Path.Combine(Home, "runtime-" + Guid.NewGuid().ToString("N") + ".json");
         try
@@ -405,11 +415,13 @@ internal sealed class CoreSession : IDisposable
 
     public Task SelectProbe(string name, CancellationToken cancellation) => Select(ProbeGroup, name, cancellation);
 
-    public async Task<WebProxy> SelectReportProbe(string name, CancellationToken cancellation)
+    public async Task<WebProxy> SelectReportProbe(int slot, string name, CancellationToken cancellation)
     {
-        await Select(ReportGroup, name, cancellation);
-        return LocalProbeProxy(reportPort, reportPassword);
+        await Select(ReportSelector(slot), name, cancellation);
+        return LocalProbeProxy(reportPorts[slot], reportPassword);
     }
+
+    static string ReportSelector(int slot) => slot == 0 ? ReportGroup : $"{ReportGroup}{slot + 1}";
 
     public async Task<string?> AutomaticMember(CancellationToken token)
     {
@@ -583,14 +595,14 @@ internal sealed class CoreSession : IDisposable
         if (!auxiliary)
         {
             groups.Add(new { name = ProbeGroup, type = "select", use = new[] { MainProvider }, hidden = true });
-            groups.Add(new { name = ReportGroup, type = "select", use = new[] { ReportProvider }, hidden = true });
-            config["listeners"] = new[]
+            var listeners = new List<object> { ProbeListener("personal-tunnel-probe", ProbeGroup, probePort, probePassword) };
+            for (int slot = 0; slot < reportPorts.Length; slot++)
             {
-                new { name = "personal-tunnel-probe", type = "http", listen = "127.0.0.1",
-                    port = probePort, proxy = ProbeGroup, users = new[] { new { username = ProbeUser, password = probePassword } } },
-                new { name = "personal-tunnel-report", type = "http", listen = "127.0.0.1",
-                    port = reportPort, proxy = ReportGroup, users = new[] { new { username = ProbeUser, password = reportPassword } } }
-            };
+                string selector = ReportSelector(slot);
+                groups.Add(new { name = selector, type = "select", use = new[] { ReportProvider }, hidden = true });
+                listeners.Add(ProbeListener($"personal-tunnel-report-{slot + 1}", selector, reportPorts[slot], reportPassword));
+            }
+            config["listeners"] = listeners;
             LoadedIkerRules = RoutingRules.ApplySwitchable(config);
         }
         if (tun)
@@ -602,6 +614,12 @@ internal sealed class CoreSession : IDisposable
             };
         return JsonSerializer.Serialize(config);
     }
+
+    static object ProbeListener(string name, string selector, int port, string password) => new
+    {
+        name, type = "http", listen = "127.0.0.1", port, proxy = selector,
+        users = new[] { new { username = ProbeUser, password } }
+    };
 
     static int FreePort()
     {

@@ -1,4 +1,4 @@
-<UserControl x:Class="PersonalTunnel.LatencyResultsView"
+<UserControl x:Class="PersonalTunnel.NodePanelView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
   <Grid>
@@ -8,9 +8,14 @@
     <Border Style="{DynamicResource Card}" Background="{DynamicResource HeroFill}" Padding="18,13" Margin="0,0,0,9">
       <StackPanel>
         <DockPanel>
-          <Button x:Name="TestAllLatency" DockPanel.Dock="Right" Content="开始测试" Click="TestClick"
-                  Style="{DynamicResource PrimaryButton}" VerticalAlignment="Center"/>
-          <TextBlock Text="节点测速" FontSize="24" FontWeight="SemiBold"/>
+          <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="8,0,0,0">
+            <Button x:Name="TestRegionLatency" Content="测本区" Click="TestClick" Margin="0,0,6,0"
+                    ToolTip="测试自动选区内的所有节点"/>
+            <Button x:Name="TestTopLatency" Content="测前 3" Click="TestClick" Margin="0,0,6,0"
+                    ToolTip="测试自动选区内排名前三的节点和当前节点"/>
+            <Button x:Name="TestAllLatency" Content="全量测速" Click="TestClick" Style="{DynamicResource PrimaryButton}"/>
+          </StackPanel>
+          <TextBlock Text="节点与测速" FontSize="24" FontWeight="SemiBold"/>
         </DockPanel>
         <DockPanel Margin="0,8,0,0">
           <Button x:Name="TestCurrentLatency" DockPanel.Dock="Right" Content="测当前延迟" Click="TestCurrentClick"
@@ -31,19 +36,38 @@
     </StackPanel>
     <Border Grid.Row="2" Style="{DynamicResource Card}" Padding="12,7">
       <Grid>
-        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-        <Grid Margin="7,3,24,8">
+        <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+        <DockPanel Margin="0,2,0,7">
+          <StackPanel x:Name="RegionControls" DockPanel.Dock="Right" Orientation="Horizontal" Margin="8,0,0,0">
+            <TextBlock Text="自动选区" Style="{DynamicResource Caption}" Margin="0,0,6,0"/>
+            <ComboBox x:Name="Region" SelectedValuePath="Tag" SelectionChanged="RegionChanged" MinWidth="105"
+                      AutomationProperties.Name="自动选择节点的地区范围">
+              <ComboBoxItem Tag="any" Content="全部地区"/>
+              <ComboBoxItem Tag="japan" Content="仅限日本"/>
+              <ComboBoxItem Tag="us" Content="仅限美国"/>
+            </ComboBox>
+            <Button x:Name="ToggleRegion" Content="显示全部" Padding="8,3" Margin="6,0,0,0" Click="ToggleRegionClick"
+                    ToolTip="改变列表显示的地区范围"/>
+          </StackPanel>
+          <Grid>
+            <TextBox x:Name="NodeSearch" TextChanged="SearchChanged" AutomationProperties.Name="搜索节点名称"/>
+            <TextBlock x:Name="SearchHint" Text="搜索节点名称" Style="{DynamicResource Caption}" Margin="9,0,0,0"
+                       IsHitTestVisible="False"/>
+          </Grid>
+        </DockPanel>
+        <Grid Grid.Row="1" Margin="7,3,24,8">
           <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="66"/><ColumnDefinition Width="97"/><ColumnDefinition Width="72"/></Grid.ColumnDefinitions>
           <TextBlock Text="节点" Style="{DynamicResource Caption}"/>
           <Button x:Name="SortDelay" Grid.Column="1" Content="延迟 ↑" Padding="3,0" MinHeight="21" HorizontalAlignment="Right" Click="SortDelayClick" ToolTip="按延迟从低到高排列"/>
           <Button x:Name="SortSpeed" Grid.Column="2" Content="下载速度" Padding="3,0" MinHeight="21" HorizontalAlignment="Right" Click="SortSpeedClick" ToolTip="按下载速度从高到低排列"/>
           <TextBlock Grid.Column="3" Text="更新时间" Style="{DynamicResource Caption}" TextAlignment="Right"/>
         </Grid>
-        <ListView Grid.Row="1" x:Name="LatencyList" Background="Transparent" BorderThickness="0"
+        <ListView Grid.Row="2" x:Name="NodeList" Background="Transparent" BorderThickness="0" KeyDown="NodeListKeyDown"
                   ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Visible"
-                  AutomationProperties.Name="节点延迟测试结果">
+                  AutomationProperties.Name="节点与测速结果" KeyboardNavigation.TabNavigation="Once">
           <ListView.ItemContainerStyle>
             <Style TargetType="ListViewItem">
+              <EventSetter Event="MouseDoubleClick" Handler="NodeDoubleClick"/>
               <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
               <Setter Property="Padding" Value="6,3"/>
               <Setter Property="MinHeight" Value="32"/>
@@ -56,10 +80,10 @@
                 <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="66"/><ColumnDefinition Width="97"/><ColumnDefinition Width="72"/></Grid.ColumnDefinitions>
                 <DockPanel Margin="0,0,6,0">
                   <Border DockPanel.Dock="Right" Padding="5,1" CornerRadius="4" Background="#DCEFE2"
-                          Visibility="{Binding CurrentBadge}" VerticalAlignment="Center" Margin="5,0,0,0">
-                    <TextBlock Text="当前" FontSize="11" Foreground="#184A3F"/>
+                          Visibility="{Binding BadgeVisibility}" VerticalAlignment="Center" Margin="5,0,0,0">
+                    <TextBlock Text="{Binding Badge}" FontSize="11" Foreground="#184A3F"/>
                   </Border>
-                  <TextBlock x:Name="RowNode" Text="{Binding Name}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}"/>
+                  <TextBlock x:Name="RowNode" Text="{Binding Label}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Label}"/>
                 </DockPanel>
                 <TextBlock x:Name="RowLatency" Grid.Column="1" Text="{Binding Result}" TextAlignment="Right"
                            ToolTip="{Binding LatencyTime}" FontWeight="SemiBold" Foreground="{Binding ResultBrush}"
@@ -72,7 +96,7 @@
             </DataTemplate>
           </ListView.ItemTemplate>
         </ListView>
-        <TextBlock x:Name="EmptyState" Grid.Row="1" Text="还没有这份订阅的测速记录" TextAlignment="Center"
+        <TextBlock x:Name="EmptyState" Grid.Row="2" TextAlignment="Center" IsHitTestVisible="False"
                    VerticalAlignment="Center" Style="{DynamicResource Caption}" TextWrapping="Wrap"/>
       </Grid>
     </Border>

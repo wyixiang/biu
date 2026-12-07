@@ -21,7 +21,8 @@ const string usage = """
       select <节点名称 | Automatic>  切换节点，Automatic 为自动选择
       delay                          测量当前节点延迟
       latency start|status|cancel    测试候选节点、查看逐项结果或取消本轮
-      show latency                   打开节点测速结果页
+      latency start top3|any|japan|us  测前 3、全部或指定地区
+      show latency                   打开节点与测速面板
       show rules                     查看路由匹配顺序、例外和内置规则集
       rules list [--overrides | --iker-config]  查看生效规则、本机例外或共享配置
       rules check [--file <路径> | --config <路径>]  用 Mihomo 校验分流规则
@@ -91,6 +92,7 @@ try
             new("subscription-period", billing + "/month"),
         ["import", "--yaml", var path] => new("import-yaml", Path.GetFullPath(path)),
         ["latency", var action] when action is "start" or "status" or "cancel" => new("latency-" + action),
+        ["latency", "start", var scope] when scope is "top3" or "any" or "japan" or "us" => new("latency-start", scope),
         ["show", "latency"] => new("show-latency"),
         ["show", "rules"] => new("show-rules"),
         ["rules", "list"] => new("list-rules", "rules"),

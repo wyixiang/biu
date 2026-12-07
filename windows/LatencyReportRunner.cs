@@ -8,19 +8,24 @@ namespace PersonalTunnel;
 // Like TunnelController, the runner and its continuations are owned by the WPF dispatcher.
 internal sealed class LatencyReportRunner
 {
-    const int Concurrency = 4;
+    const int ScopedLatencyWorkers = 4;
+    const int AllLatencyWorkers = 12;
     string? profileId;
     CancellationTokenSource? running;
     readonly Dictionary<string, LatencyRow> latest = new(StringComparer.Ordinal);
     LatencyRow[] rows = [];
     Task draining = Task.CompletedTask;
     long lastUpdate;
+    Action? onInterrupted;
 
     public LatencyReport? Current { get; private set; }
     LatencyReport? LastCompleted { get; set; }
     public IReadOnlyDictionary<string, LatencyRow> Latest => latest;
     public bool IsRunning => running is not null;
     public event Action? Changed;
+
+    internal static int LatencyWorkers(string region, bool topOnly = false) =>
+        region == "any" && !topOnly ? AllLatencyWorkers : ScopedLatencyWorkers;
 
     public void UseProfile(string? id)
     {
@@ -77,22 +82,25 @@ internal sealed class LatencyReportRunner
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or CryptographicException) { return false; }
     }
 
-    public void Start(string[] names, string region, Task<string?> activeAtStart, Func<string, Task<int?>> probe,
-        Func<string, CancellationToken, Task<double?>> download, Func<bool> connected,
+    public void Start(string[] names, string region, bool topOnly, int downloadWorkers, Task<string?> activeAtStart,
+        Func<string, Task<int?>> probe, Func<int, string, CancellationToken, Task<double?>> download, Func<bool> connected,
         Action<IReadOnlyList<(string Name, bool Healthy, bool ConfirmedByRetry)>>? observe = null,
-        Action<NodeMeasurement[], string?>? completed = null)
+        Action<NodeMeasurement[], string?>? completed = null, Action? interrupted = null)
     {
         var round = new CancellationTokenSource();
         running = round;
+        onInterrupted = interrupted;
         string? knownActive = activeAtStart.IsCompletedSuccessfully ? activeAtStart.Result : null;
         rows = names.Select(name => new LatencyRow(name, SpeedStatus: "pending-ranking", ActiveAtStart: name == knownActive)).ToArray();
-        Current = new(DateTimeOffset.Now, null, [.. rows], "running", Region: region);
-        draining = Measure(draining, round, activeAtStart, probe, download, connected, observe, completed);
+        Current = new(DateTimeOffset.Now, null, [.. rows], "running", Region: region, TopOnly: topOnly);
+        draining = Measure(draining, round, LatencyWorkers(region, topOnly), downloadWorkers, activeAtStart, probe, download,
+            connected, observe, completed);
         Changed?.Invoke();
     }
 
-    async Task Measure(Task previous, CancellationTokenSource round, Task<string?> activeAtStart, Func<string, Task<int?>> probe,
-        Func<string, CancellationToken, Task<double?>> download, Func<bool> connected,
+    async Task Measure(Task previous, CancellationTokenSource round, int latencyWorkers, int downloadWorkers,
+        Task<string?> activeAtStart, Func<string, Task<int?>> probe,
+        Func<int, string, CancellationToken, Task<double?>> download, Func<bool> connected,
         Action<IReadOnlyList<(string Name, bool Healthy, bool ConfirmedByRetry)>>? observe,
         Action<NodeMeasurement[], string?>? completed)
     {
@@ -104,40 +112,26 @@ internal sealed class LatencyReportRunner
             if (running != round) return;
             int activeIndex = Array.FindIndex(rows, row => row.Name == active);
             if (activeIndex >= 0) rows[activeIndex] = rows[activeIndex] with { ActiveAtStart = true };
-            int next = 0;
-            async Task Worker()
-            {
-                while (running == round && next < rows.Length)
-                {
-                    if (!connected()) { Cancel("连接已断开，测速已取消。"); return; }
-                    int index = next++;
-                    var row = rows[index];
-                    rows[index] = row with { Status = "testing" };
-                    Publish();
-                    // The core finishes an accepted probe even after a client cancellation.
-                    // Drain at most four outstanding requests before starting another round.
-                    var (ms, status) = await Check(row.Name, probe);
-                    if (observe is not null && ms is null && running == round && connected())
-                        (ms, status) = await Check(row.Name, probe);
-                    if (running != round) return;
-                    rows[index] = row with { LatencyMs = ms, Status = status, TestedAt = DateTimeOffset.Now,
-                        SpeedStatus = ms.HasValue ? "pending-ranking" : "skipped" };
-                    Merge(rows[index]);
-                    Publish();
-                }
-            }
-
-            var workers = Enumerable.Range(0, Math.Min(Concurrency, rows.Length)).Select(_ => Worker()).ToArray();
-            Publish(force: true);
-            await Task.WhenAll(workers);
+            else if (Current!.TopOnly && active is not null)
+                rows = [.. rows, new(active, SpeedStatus: "pending-ranking", ActiveAtStart: true)];
+            var positions = Enumerable.Range(0, rows.Length).ToArray();
+            await MeasureLatencies(round, positions, latencyWorkers, probe, connected, mergeFailures: observe is null);
             if (running != round) return;
-            await MeasureDownloads(round, active, download, connected);
+            if (observe is not null)
+            {
+                // Confirm failures with fewer concurrent requests before reporting node health.
+                var failed = positions.Where(index => rows[index].LatencyMs is null).ToArray();
+                await MeasureLatencies(round, failed, ScopedLatencyWorkers, probe, connected);
+            }
+            if (running != round) return;
+            await MeasureDownloads(round, active, downloadWorkers, download, connected);
             if (running != round) return;
             if (!connected()) { Cancel("连接已断开，测速已取消。"); return; }
             var complete = Current! with { FinishedAt = DateTimeOffset.Now, Rows = [.. rows], Status = "completed" };
             if (!TrySave(complete)) complete = complete with { Notice = "测速已完成，但无法保存到本机。" };
             Current = LastCompleted = complete;
             running = null;
+            onInterrupted = null;
             Changed?.Invoke();
             observe?.Invoke(complete.Rows.Select(row => (row.Name, row.Status == "ok", row.Status != "ok")).ToArray());
             completed?.Invoke(complete.Rows.Select(row => new NodeMeasurement(row.Name, row.LatencyMs, row.DownloadMbps, row.SpeedStatus)).ToArray(), active);
@@ -149,12 +143,41 @@ internal sealed class LatencyReportRunner
         finally { round.Dispose(); }
     }
 
-    async Task MeasureDownloads(CancellationTokenSource round, string? active, Func<string, CancellationToken, Task<double?>> download,
-        Func<bool> connected)
+    async Task MeasureLatencies(CancellationTokenSource round, int[] positions, int concurrency,
+        Func<string, Task<int?>> probe, Func<bool> connected, bool mergeFailures = true)
+    {
+        if (positions.Length == 0) return;
+        int next = 0;
+        async Task Worker()
+        {
+            while (running == round && next < positions.Length)
+            {
+                if (!connected()) { Cancel("连接已断开，测速已取消。"); return; }
+                int index = positions[next++];
+                var row = rows[index];
+                rows[index] = row with { Status = "testing" };
+                Publish();
+                // Drain accepted Mihomo probes before a new round can reuse the report provider.
+                var (ms, status) = await Check(row.Name, probe);
+                if (running != round) return;
+                rows[index] = row with { LatencyMs = ms, Status = status, TestedAt = DateTimeOffset.Now,
+                    SpeedStatus = ms.HasValue ? "pending-ranking" : "skipped" };
+                if (ms.HasValue || mergeFailures) Merge(rows[index]);
+                Publish();
+            }
+        }
+        var workers = Enumerable.Range(0, Math.Min(concurrency, positions.Length)).Select(_ => Worker()).ToArray();
+        if (running == round) Publish(force: true);
+        await Task.WhenAll(workers);
+    }
+
+    async Task MeasureDownloads(CancellationTokenSource round, string? active, int concurrency,
+        Func<int, string, CancellationToken, Task<double?>> download, Func<bool> connected)
     {
         var reachable = rows.Where(row => row.LatencyMs.HasValue)
             .Select(row => (row.Name, row.LatencyMs!.Value));
-        var selected = NodeOptimizer.SpeedCandidates(reachable, active);
+        var selected = Current!.TopOnly ? reachable.Select(row => row.Name).ToArray()
+            : NodeOptimizer.SpeedCandidates(reachable, active);
         var indices = rows.Select((row, index) => (row.Name, index)).ToDictionary(item => item.Name, item => item.index);
         foreach (var row in rows)
             if (row.LatencyMs.HasValue) rows[indices[row.Name]] = row with { SpeedStatus = "not-ranked" };
@@ -164,31 +187,36 @@ internal sealed class LatencyReportRunner
             rows[index] = rows[index] with { SpeedStatus = "queued" };
         }
 
-        // All samples share one dedicated selector and listener. Finish each download
-        // before selecting the next node so its body always belongs to the named node.
-        foreach (var name in selected)
+        int next = 0;
+        // Each worker has its own selector and listener so samples stay tied to their nodes.
+        async Task Worker(int slot)
         {
-            if (running != round) return;
-            int index = indices[name];
-            var row = rows[index];
-            if (!connected()) { Cancel("连接已断开，测速已取消。"); return; }
-            rows[index] = row with { SpeedStatus = "testing" };
-            Publish(force: true);
-            double? mbps = null;
-            string status;
-            try
+            while (running == round && next < selected.Length)
             {
-                mbps = await download(row.Name, round.Token);
-                status = mbps > 0 ? "ok" : "failed";
+                if (!connected()) { Cancel("连接已断开，测速已取消。"); return; }
+                int index = indices[selected[next++]];
+                var row = rows[index];
+                rows[index] = row with { SpeedStatus = "testing" };
+                Publish();
+                double? mbps = null;
+                string status;
+                try
+                {
+                    mbps = await download(slot, row.Name, round.Token);
+                    status = mbps > 0 ? "ok" : "failed";
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or TimeoutException) { status = "timeout"; }
+                catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidOperationException) { status = "failed"; }
+                if (running != round) return;
+                rows[index] = row with { DownloadMbps = mbps > 0 ? mbps : null, SpeedStatus = status,
+                    SpeedTestedAt = DateTimeOffset.Now };
+                Merge(rows[index]);
+                Publish();
             }
-            catch (Exception ex) when (ex is OperationCanceledException or TimeoutException) { status = "timeout"; }
-            catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidOperationException) { status = "failed"; }
-            if (running != round) return;
-            rows[index] = row with { DownloadMbps = mbps > 0 ? mbps : null, SpeedStatus = status,
-                SpeedTestedAt = DateTimeOffset.Now };
-            Merge(rows[index]);
-            Publish();
         }
+        var workers = Enumerable.Range(0, Math.Min(concurrency, selected.Length)).Select(Worker).ToArray();
+        if (running == round) Publish(force: true);
+        await Task.WhenAll(workers);
     }
 
     static async Task<(int? Ms, string Status)> Check(string name, Func<string, Task<int?>> probe)
@@ -221,7 +249,10 @@ internal sealed class LatencyReportRunner
     {
         var round = running;
         running = null;
+        var interrupted = onInterrupted;
+        onInterrupted = null;
         round?.Cancel();
+        interrupted?.Invoke();
         Current = Current! with { Status = status, FinishedAt = DateTimeOffset.Now, Notice = notice,
             Rows = rows.Select(row => row with {
                 Status = row.Status == "testing" ? "pending" : row.Status,

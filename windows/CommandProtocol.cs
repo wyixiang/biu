@@ -16,7 +16,8 @@ internal sealed record TunnelState(bool ProfileLoaded, bool Connected, string? M
     string AutoRegion, string? ActiveNode, DateTimeOffset? LastNodeCheck, NodeMeasurement[] NodeQuality,
     long? DownloadBytesPerSecond = null, long? UploadBytesPerSecond = null,
     SubscriptionQuota? Quota = null, string RoutingMode = "ikerRule", SubscriptionInfo? ProfileInfo = null,
-    DateTimeOffset? NextNodeCheck = null, bool NodeCheckRunning = false, string? HealthUpdateNotice = null);
+    DateTimeOffset? NextNodeCheck = null, bool NodeCheckRunning = false, string? HealthUpdateNotice = null,
+    DateTimeOffset? NextTopNodeCheck = null, DateTimeOffset? NextFullNodeCheck = null);
 
 internal sealed record SubscriptionQuota(long? RemainingBytes, long? TotalBytes, long? UsedBytes,
     bool Unlimited, DateTimeOffset? ExpiresAt, DateTimeOffset UpdatedAt, DateOnly? NextResetDate = null);
@@ -29,7 +30,7 @@ internal sealed record NodeMeasurement(string Name, int? LatencyMs, double? Down
 internal sealed record LatencyRow(string Name, int? LatencyMs = null, string Status = "pending", DateTimeOffset? TestedAt = null,
     double? DownloadMbps = null, string? SpeedStatus = null, bool ActiveAtStart = false, DateTimeOffset? SpeedTestedAt = null);
 internal sealed record LatencyReport(DateTimeOffset StartedAt, DateTimeOffset? FinishedAt, LatencyRow[] Rows,
-    string Status, string? Notice = null, string Region = "any");
+    string Status, string? Notice = null, string Region = "any", bool TopOnly = false);
 
 internal sealed record CommandResult(bool Ok, string Message, TunnelState? State = null,
     int? ImportedNodes = null, int? LatencyMs = null, LatencyReport? Report = null, string[]? Rules = null,

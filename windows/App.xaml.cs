@@ -145,8 +145,8 @@ public partial class App : Application
                 return controller!.Result(true, "已打开窗口。");
             case "show-latency":
                 ShowWindow();
-                dashboard!.OpenLatencyPage();
-                return controller!.Result(true, "已打开节点测速结果。");
+                dashboard!.OpenNodesPage();
+                return controller!.Result(true, "已打开节点与测速。");
             case "show-rules":
                 ShowWindow();
                 dashboard!.OpenRulesPage();

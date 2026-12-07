@@ -7,7 +7,8 @@ using System.Text.Json;
 namespace PersonalTunnel;
 
 internal sealed record HeldCore(Guid JobId, int ProcessId, long StartedAt, int ProxyPort, int ApiPort,
-    string Secret, int ProbePort, string ProbePassword, int ReportPort, string ReportPassword, string[]? LoadedIkerRules)
+    string Secret, int ProbePort, string ProbePassword, int ReportPort, string ReportPassword, string[]? LoadedIkerRules,
+    int[]? AdditionalReportPorts = null)
 {
     public Process OpenProcess(KillOnCloseJob job)
     {
@@ -27,7 +28,8 @@ internal sealed record HeldCore(Guid JobId, int ProcessId, long StartedAt, int P
 }
 
 internal sealed record HeldTunnel(int Version, Guid Id, HeldCore Core, string Mode, string RoutingMode,
-    string? SelectedNode, string? SubscriptionId);
+    string? SelectedNode, string? SubscriptionId, DateTimeOffset? NextTop = null, DateTimeOffset? NextFull = null,
+    DateTimeOffset? NextRecovery = null);
 
 internal sealed class TunnelHandoff(HeldTunnel tunnel, EventWaitHandle release) : IDisposable
 {

@@ -8,7 +8,7 @@ using System.Text.RegularExpressions;
 
 namespace PersonalTunnel;
 
-internal sealed record NodeDecision(string? SwitchTo, TimeSpan NextCheck, string Reason = "keep_current");
+internal sealed record NodeDecision(string? SwitchTo, TimeSpan? RecheckAfter = null, string Reason = "keep_current");
 internal readonly record struct TransferProbe(bool Passed, string? Failure = null, int? HttpStatus = null,
     long? ElapsedMs = null, SocketError? SocketError = null);
 
@@ -151,7 +151,6 @@ internal sealed partial class NodeOptimizer
     {
         var round = settings ?? NodeCheckSettings.Load();
         SetHealthCriteria(round);
-        var normalInterval = round.NormalInterval;
         var incumbent = samples.FirstOrDefault(x => x.Name == active);
         var warning = TrackSevere(samples, active, now);
         // A later speed sample can succeed on an otherwise intermittent path.
@@ -166,38 +165,33 @@ internal sealed partial class NodeOptimizer
                     .OrderBy(x => x.LatencyMs).ThenBy(x => x.Name, StringComparer.Ordinal).FirstOrDefault();
                 if (reachable is not null)
                     return active == CoreSession.Blocked || ++outages >= 2
-                        ? new(reachable.Name, normalInterval, "latency_fallback") : new(null, FailureInterval, "confirm_latency_failure");
+                        ? new(reachable.Name, Reason: "latency_fallback") : new(null, FailureInterval, "confirm_latency_failure");
                 if (active == CoreSession.Blocked) return new(null, FailureInterval, "region_unavailable");
             }
             if (Region != "any" && !Matches(active)) return new(CoreSession.Blocked, FailureInterval, "region_unavailable");
             if (active == CoreSession.Automatic || incumbent is null || incumbent.LatencyMs is > 0)
             {
                 outages = misses = 0;
-                return new(null, normalInterval);
+                return new(null);
             }
             if (++outages < 2) return new(null, FailureInterval, "confirm_latency_failure");
-            return Region == "any" ? new(CoreSession.Automatic, normalInterval, "automatic_fallback")
+            return Region == "any" ? new(CoreSession.Automatic, Reason: "automatic_fallback")
                 : new(CoreSession.Blocked, FailureInterval, "region_unavailable");
         }
 
-        double fastest = eligible.Max(x => x.DownloadMbps!.Value);
-        int lowest = eligible.Min(x => x.LatencyMs!.Value);
-        var ranking = eligible.Select(x => (Measurement: x, Score:
-            .55 * lowest / x.LatencyMs!.Value + .45 * x.DownloadMbps!.Value / fastest))
-            .OrderByDescending(x => x.Score).ThenBy(x => x.Measurement.LatencyMs)
-            .ThenBy(x => x.Measurement.Name, StringComparer.Ordinal).ToArray();
+        var ranking = Rank(eligible);
         var leader = ranking[0];
-        if (failedPath is not null) return new(leader.Measurement.Name, normalInterval, "active_transfer_failed");
-        if (awaitingFirstMeasurement || !Matches(active)) return new(leader.Measurement.Name, normalInterval, "initial_selection");
+        if (failedPath is not null) return new(leader.Measurement.Name, Reason: "active_transfer_failed");
+        if (awaitingFirstMeasurement || !Matches(active)) return new(leader.Measurement.Name, Reason: "initial_selection");
 
         if (warning is { } confirmed)
         {
             var untilConfirmation = confirmed.Since + FailureInterval - now;
-            return untilConfirmation <= TimeSpan.Zero ? new(confirmed.Better, normalInterval, "performance_degraded")
+            return untilConfirmation <= TimeSpan.Zero ? new(confirmed.Better, Reason: "performance_degraded")
                 : new(null, untilConfirmation, "confirm_performance_drop");
         }
         if (incumbent is not null && incumbent.LatencyMs is null)
-            return ++outages >= 2 ? new(leader.Measurement.Name, normalInterval, "active_latency_failed")
+            return ++outages >= 2 ? new(leader.Measurement.Name, Reason: "active_latency_failed")
                 : new(null, FailureInterval, "confirm_latency_failure");
 
         outages = 0;
@@ -207,13 +201,13 @@ internal sealed partial class NodeOptimizer
         {
             misses = 0;
             challenger = null;
-            return new(null, normalInterval);
+            return new(null);
         }
 
         if (incumbent is null || incumbent.SpeedStatus == "not-ranked")
         {
             misses = 0;
-            return new(null, normalInterval);
+            return new(null);
         }
         if (challenger != leader.Measurement.Name)
         {
@@ -221,8 +215,34 @@ internal sealed partial class NodeOptimizer
             misses = 0;
         }
         return ++misses >= 3 && now - lastSwitch >= MinimumDwell
-            ? new(leader.Measurement.Name, normalInterval, "performance_leader")
-            : new(null, normalInterval, "pending_performance_leader");
+            ? new(leader.Measurement.Name, Reason: "performance_leader")
+            : new(null, Reason: "pending_performance_leader");
+    }
+
+    static (NodeMeasurement Measurement, double Score)[] Rank(NodeMeasurement[] eligible)
+    {
+        if (eligible.Length == 0) return [];
+        double fastest = eligible.Max(x => x.DownloadMbps!.Value);
+        int lowest = eligible.Min(x => x.LatencyMs!.Value);
+        return eligible.Select(x => (Measurement: x, Score:
+            .55 * lowest / x.LatencyMs!.Value + .45 * x.DownloadMbps!.Value / fastest))
+            .OrderByDescending(x => x.Score).ThenBy(x => x.Measurement.LatencyMs)
+            .ThenBy(x => x.Measurement.Name, StringComparer.Ordinal).ToArray();
+    }
+
+    internal string[] TopCandidates(string[] names, IReadOnlyDictionary<string, LatencyRow> latest, string? active)
+    {
+        var candidates = names.Where(Matches).Select(name =>
+        {
+            var sample = latest.GetValueOrDefault(name);
+            return new NodeMeasurement(name, sample?.LatencyMs, sample?.DownloadMbps);
+        }).ToArray();
+        var ranked = Rank(candidates.Where(sample => sample.LatencyMs is > 0 && sample.DownloadMbps is > 0).ToArray());
+        var top = ranked.Select(result => result.Measurement.Name)
+            .Concat(candidates.OrderBy(sample => sample.LatencyMs ?? int.MaxValue).Select(sample => sample.Name))
+            .Distinct(StringComparer.Ordinal).Take(3);
+        return active is not null && names.Contains(active)
+            ? top.Append(active).Distinct(StringComparer.Ordinal).ToArray() : top.ToArray();
     }
 
     internal static string[] SpeedCandidates(IEnumerable<(string Name, int LatencyMs)> reachable, string? active)
@@ -235,7 +255,8 @@ internal sealed partial class NodeOptimizer
     }
 
     public async Task<NodeMeasurement[]> Measure(CoreSession core, string[] names, string? active, CancellationToken cancellation,
-        bool restrictRegion = true, bool confirmFailures = false, NodeCheckSettings? settings = null)
+        bool restrictRegion = true, bool confirmFailures = false, NodeCheckSettings? settings = null,
+        bool measureAllSpeeds = false, int latencyWorkers = 4)
     {
         var round = settings ?? NodeCheckSettings.Load();
         if (restrictRegion) SetHealthCriteria(round);
@@ -243,7 +264,7 @@ internal sealed partial class NodeOptimizer
             .Distinct(StringComparer.Ordinal).ToArray();
         var latencies = new ConcurrentDictionary<string, int>();
         await Parallel.ForEachAsync(candidates,
-            new ParallelOptions { MaxDegreeOfParallelism = 4, CancellationToken = cancellation },
+            new ParallelOptions { MaxDegreeOfParallelism = latencyWorkers, CancellationToken = cancellation },
             async (candidate, token) =>
             {
                 var latency = await ReadDelay(core, candidate, token, settings: round);
@@ -255,7 +276,9 @@ internal sealed partial class NodeOptimizer
                 if (latency.HasValue) latencies[candidate] = latency.Value;
             });
 
-        var finalists = SpeedCandidates(latencies.Select(node => (node.Key, node.Value)), active);
+        var finalists = measureAllSpeeds
+            ? candidates.Where(latencies.ContainsKey).ToArray()
+            : SpeedCandidates(latencies.Select(node => (node.Key, node.Value)), active);
         var speeds = new Dictionary<string, double>();
         foreach (var node in finalists)
         {
