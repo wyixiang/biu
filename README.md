@@ -11,7 +11,7 @@ Windows 和 Android 共用 Mihomo v1.19.34 内核。两端支持 ClashMeta HTTPS
 
 把 ZIP 解压到普通用户目录，运行 `Windows/PersonalTunnel.exe`。程序需要 Microsoft .NET 10 Desktop Runtime (x64)。
 
-默认使用 Windows 系统代理，覆盖遵循系统代理的应用。需要接管系统流量时，断开连接，选择 TUN 并按 Windows 提示授权。关闭主窗口会收起界面并保留连接。单击任务栏上的小梯子状态卡可重新打开窗口；右键选择「断开并退出」可结束程序。上次异常退出后，重新打开会尝试恢复原来的 Windows 代理设置。
+默认使用 Windows 系统代理，覆盖遵循系统代理的应用。需要接管系统流量时，断开连接，选择 TUN 并按 Windows 提示授权。关闭主窗口会收起界面并保留连接。单击任务栏上的 biu 状态卡可重新打开窗口。右键选择「断开并退出」可结束程序。上次异常退出后，重新打开会尝试恢复原来的 Windows 代理设置。
 
 需要在联网时更新 biu，可右键任务栏状态卡选择「保留连接并退出」，也可运行 `PersonalTunnel.Cli.exe keep-tunnel`。无界面助手会保留原来的 Mihomo 进程、节点和流量连接。启动支持此功能的新版后，biu 会先校验并接回原进程，再退出助手。TUN 模式需要以管理员身份接回。
 

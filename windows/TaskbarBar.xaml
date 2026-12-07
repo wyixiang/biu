@@ -20,8 +20,8 @@
         <ColumnDefinition Width="78"/>
       </Grid.ColumnDefinitions>
       <Grid Width="22" Height="23" HorizontalAlignment="Left">
-        <Image Source="/Assets/PersonalTunnel.ico" Width="19" Height="19" HorizontalAlignment="Left" VerticalAlignment="Top"
-               RenderOptions.BitmapScalingMode="HighQuality"/>
+        <Image Source="/Assets/biu-mark.png" Width="19" Height="19" HorizontalAlignment="Left" VerticalAlignment="Top"
+               SnapsToDevicePixels="True" RenderOptions.BitmapScalingMode="HighQuality"/>
         <Ellipse x:Name="Indicator" Width="7" Height="7" StrokeThickness="1" Stroke="{Binding Background, ElementName=Surface}"
                  VerticalAlignment="Bottom" HorizontalAlignment="Right"/>
       </Grid>
