@@ -43,6 +43,7 @@ internal sealed class TunnelController : IDisposable
     SubscriptionQuota? quota;
     SubscriptionInfo? profileInfo;
     DateTimeOffset nextQuotaCheck;
+    DateTimeOffset? nextSubscriptionRefresh;
     int profileVersion;
     Task<CommandResult>? pendingQuota;
 
@@ -62,7 +63,7 @@ internal sealed class TunnelController : IDisposable
                     ? (activeNode == CoreSession.Automatic ? automaticMember : activeNode) : null,
                 lastNodeCheck, nodeQuality, DownloadBytesPerSecond, UploadBytesPerSecond, quota, routingMode, profileInfo,
                 scheduled ? schedule.NextCheck : null, runningNodeCheck is not null, healthUpdateNotice,
-                scheduled ? schedule.NextTop : null, scheduled ? schedule.NextFull : null);
+                scheduled ? schedule.NextTop : null, scheduled ? schedule.NextFull : null, nextSubscriptionRefresh);
         }
     }
     public bool Busy { get; private set; }
@@ -256,6 +257,13 @@ internal sealed class TunnelController : IDisposable
         quota = CoreSession.LoadQuota(Subscription);
         profileInfo = ProfileDetails.WithPeriods(CoreSession.InspectProfile(Subscription), Subscription);
         nextQuotaCheck = quota is null ? DateTimeOffset.MinValue : quota.UpdatedAt.AddMinutes(30);
+        nextSubscriptionRefresh = null;
+        if (Subscription.Length != 0)
+        {
+            var updated = profileInfo?.UpdatedAt ?? DateTimeOffset.Now;
+            var attempt = ProfileDetails.LastScheduledRefresh(Subscription);
+            nextSubscriptionRefresh = NodeCheckSchedule.NextRefresh(updated, attempt);
+        }
     }
 
     void ReadReportProfile()
@@ -599,7 +607,8 @@ internal sealed class TunnelController : IDisposable
             Changed?.Invoke();
         }
         var now = DateTimeOffset.Now;
-        if (Subscription.Length != 0 && now >= nextQuotaCheck) _ = RefreshQuota();
+        bool refreshDue = nextSubscriptionRefresh is { } refresh && now >= refresh;
+        if (!refreshDue && Subscription.Length != 0 && now >= nextQuotaCheck) _ = RefreshQuota();
         if (routingMode != "direct" && session is { Active: true } current && activeNode is { } currentNode)
         {
             if (currentNode == CoreSession.Automatic && !readingMember && now >= nextMemberRead)
@@ -620,6 +629,8 @@ internal sealed class TunnelController : IDisposable
         if (CanRefreshActiveSubscription && !awaitingSubscriptionRecovery && session is { Active: true } &&
             failures.Pending && failures.TryBegin(now))
             _ = RefreshAfterNodeFailure();
+        else if (refreshDue && pendingQuota is not { IsCompleted: false })
+            _ = RefreshDailySubscription(now);
     }
 
     async Task ReadAutomaticMember(CoreSession current)
@@ -1005,6 +1016,19 @@ internal sealed class TunnelController : IDisposable
                 (result.Ok ? "新订阅已保存，当前连接继续使用已加载节点" : "更新失败，可在管理订阅中重试"));
         }
         finally { failures.Finish(); }
+    }
+
+    async Task RefreshDailySubscription(DateTimeOffset now)
+    {
+        nextSubscriptionRefresh = now + NodeCheckSchedule.RefreshInterval;
+        var result = await Run("正在每日更新订阅…", () =>
+        {
+            ProfileDetails.RecordScheduledRefresh(Subscription, now);
+            return ImportSubscription(Subscription);
+        }, "每日订阅更新失败。");
+        diagnostics.Write("subscription_refresh", new { trigger = "daily", outcome = result.Ok ? "saved" : "failed",
+            pending = result.Ok && session?.Active == true, nodes = result.ImportedNodes });
+        RecordSubscriptionEvent($"每日订阅更新 · {result.Message}");
     }
 
     void RecordSubscriptionEvent(string text)

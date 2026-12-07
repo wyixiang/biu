@@ -10,8 +10,27 @@ namespace PersonalTunnel;
 internal static partial class ProfileDetails
 {
     sealed record Periods(string Source, string Billing, string Allowance);
+    sealed record RefreshAttempt(string Source, DateTimeOffset At);
     static string PeriodFile => Path.Combine(CoreSession.Home, "subscription-period.json");
+    static string RefreshFile => Path.Combine(CoreSession.Home, "subscription-refresh.json");
     static string SourceId(string url) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(url)));
+
+    public static DateTimeOffset? LastScheduledRefresh(string url)
+    {
+        try
+        {
+            var attempt = JsonSerializer.Deserialize<RefreshAttempt>(File.ReadAllText(RefreshFile));
+            return attempt?.Source == SourceId(url) ? attempt.At : null;
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { return null; }
+    }
+
+    public static void RecordScheduledRefresh(string url, DateTimeOffset at)
+    {
+        string temporary = RefreshFile + ".tmp";
+        File.WriteAllText(temporary, JsonSerializer.Serialize(new RefreshAttempt(SourceId(url), at)));
+        File.Move(temporary, RefreshFile, overwrite: true);
+    }
 
     public static SubscriptionInfo? WithPeriods(SubscriptionInfo? info, string url)
     {

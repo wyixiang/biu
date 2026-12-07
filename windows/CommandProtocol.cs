@@ -17,7 +17,7 @@ internal sealed record TunnelState(bool ProfileLoaded, bool Connected, string? M
     long? DownloadBytesPerSecond = null, long? UploadBytesPerSecond = null,
     SubscriptionQuota? Quota = null, string RoutingMode = "ikerRule", SubscriptionInfo? ProfileInfo = null,
     DateTimeOffset? NextNodeCheck = null, bool NodeCheckRunning = false, string? HealthUpdateNotice = null,
-    DateTimeOffset? NextTopNodeCheck = null, DateTimeOffset? NextFullNodeCheck = null);
+    DateTimeOffset? NextTopNodeCheck = null, DateTimeOffset? NextFullNodeCheck = null, DateTimeOffset? NextSubscriptionRefresh = null);
 
 internal sealed record SubscriptionQuota(long? RemainingBytes, long? TotalBytes, long? UsedBytes,
     bool Unlimited, DateTimeOffset? ExpiresAt, DateTimeOffset UpdatedAt, DateOnly? NextResetDate = null);

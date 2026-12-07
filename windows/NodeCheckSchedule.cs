@@ -6,9 +6,12 @@ internal sealed class NodeCheckSchedule
 {
     public static readonly TimeSpan TopInterval = TimeSpan.FromMinutes(10);
     public static readonly TimeSpan FullInterval = TimeSpan.FromHours(1);
+    public static readonly TimeSpan RefreshInterval = TimeSpan.FromDays(1);
     public DateTimeOffset NextTop { get; private set; }
     public DateTimeOffset NextFull { get; private set; }
     public DateTimeOffset? NextRecovery { get; private set; }
+    public static DateTimeOffset NextRefresh(DateTimeOffset updated, DateTimeOffset? attempted) =>
+        (attempted is { } at && at > updated ? at : updated) + RefreshInterval;
     public DateTimeOffset NextCheck
     {
         get
