@@ -102,7 +102,7 @@ internal sealed class CoreSession : IDisposable
     public void AcceptHandoff()
     {
         ownsCore = true;
-        _ = MonitorRoutingLog(logReader.Token);
+        StartConnectionLogging();
     }
 
     public void ReleaseToHelper() => ownsCore = false;
@@ -240,7 +240,7 @@ internal sealed class CoreSession : IDisposable
                     {
                         using var json = JsonDocument.Parse(await res.Content.ReadAsStringAsync(timeout.Token));
                         var nodes = NodeNames(json.RootElement);
-                        if (!auxiliary) _ = MonitorRoutingLog(logReader.Token);
+                        if (!auxiliary) StartConnectionLogging();
                         return nodes;
                     }
                 }
@@ -273,6 +273,12 @@ internal sealed class CoreSession : IDisposable
         using var response = await api.GetAsync($"proxies/{Group}");
         response.EnsureSuccessStatusCode();
         return JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+    }
+
+    void StartConnectionLogging()
+    {
+        _ = MonitorRoutingLog(logReader.Token);
+        _ = new WebConnectionMonitor().Run(api, () => logPolicy, logReader.Token);
     }
 
     async Task MonitorRoutingLog(CancellationToken token)

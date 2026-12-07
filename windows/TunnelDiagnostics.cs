@@ -5,9 +5,8 @@ using System.Text.Json;
 namespace PersonalTunnel;
 
 // The controller writes this timeline on its dispatcher. It stays local to the device.
-internal sealed class TunnelDiagnostics(string directory)
+internal sealed class TunnelDiagnostics(string directory, string prefix = "tunnel-")
 {
-    const string Prefix = "tunnel-";
     const int MaxDailyBytes = 2 * 1024 * 1024;
     public static TunnelDiagnostics Local { get; } = new(RoutingLog.DirectoryPath);
     DateOnly date;
@@ -17,13 +16,13 @@ internal sealed class TunnelDiagnostics(string directory)
     {
         var now = DateTimeOffset.Now;
         var today = DateOnly.FromDateTime(now.DateTime);
-        var file = Path.Combine(directory, $"{Prefix}{today:yyyy-MM-dd}.jsonl");
+        var file = Path.Combine(directory, $"{prefix}{today:yyyy-MM-dd}.jsonl");
         try
         {
             if (date != today)
             {
                 Directory.CreateDirectory(directory);
-                RoutingLog.Prune(directory, Prefix, today);
+                RoutingLog.Prune(directory, prefix, today);
                 size = File.Exists(file) ? new FileInfo(file).Length : 0;
                 date = today;
             }
