@@ -2,6 +2,8 @@
 
 Windows 和 Android 共用 Mihomo v1.19.34 内核。两端支持 ClashMeta HTTPS 订阅或本地 YAML、手动更新、自动选节点、手动切换和节点延迟测试。
 
+iOS 和 macOS 源码及签名构建步骤见 [Apple 客户端](apple/README.md)。
+
 ## 开始使用
 
 1. 粘贴服务商提供的 ClashMeta HTTPS 订阅链接，或者通过「导入 YAML」打开本地配置。工具读取 YAML 中的 `proxies` 节点，使用内置分流策略。

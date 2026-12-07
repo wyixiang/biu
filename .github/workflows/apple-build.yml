@@ -1,0 +1,31 @@
+name: Apple build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.4'
+          cache-dependency-path: apple/Engine/go.sum
+      - name: Test the embedded controller lifecycle
+        working-directory: apple/Engine
+        run: go test -mod=readonly -tags=with_gvisor ./...
+      - name: Generate the Apple project
+        run: |
+          brew install xcodegen
+          bash apple/scripts/prepare.sh
+      - name: Build macOS
+        run: xcodebuild -project apple/biu.xcodeproj -scheme BiuMac -configuration Release -destination 'generic/platform=macOS' -derivedDataPath apple/.generated/mac-build CODE_SIGNING_ALLOWED=NO build
+      - name: Build iOS and its network extension
+        run: xcodebuild -project apple/biu.xcodeproj -scheme BiuIOS -configuration Release -destination 'generic/platform=iOS' -derivedDataPath apple/.generated/ios-build CODE_SIGNING_ALLOWED=NO build
+      - name: Build the iOS simulator target
+        run: xcodebuild -project apple/biu.xcodeproj -scheme BiuIOS -configuration Debug -destination 'generic/platform=iOS Simulator' -derivedDataPath apple/.generated/sim-build CODE_SIGNING_ALLOWED=NO build

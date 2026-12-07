@@ -1,0 +1,134 @@
+name: biu
+options:
+  bundleIdPrefix: net.personaltunnel
+  deploymentTarget:
+    iOS: "16.0"
+    macOS: "13.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    CURRENT_PROJECT_VERSION: 1
+    MARKETING_VERSION: "0.1.0"
+    CODE_SIGN_STYLE: Automatic
+packages:
+  Yams:
+    url: https://github.com/jpsim/Yams.git
+    exactVersion: 5.4.0
+targets:
+  BiuMac:
+    type: application
+    platform: macOS
+    sources:
+      - Shared
+      - App
+      - path: .generated/Common
+        buildPhase: resources
+      - path: .generated/MacAssets.xcassets
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.personaltunnel.biu.mac
+        PRODUCT_NAME: biu
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+    info:
+      path: .generated/Mac-Info.plist
+      properties:
+        CFBundleDisplayName: biu
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    dependencies:
+      - package: Yams
+      - sdk: SystemConfiguration.framework
+      - sdk: Security.framework
+    postBuildScripts:
+      - name: Install Mihomo helper
+        inputFiles:
+          - $(SRCROOT)/.generated/mihomo
+        outputFiles:
+          - $(TARGET_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/Helpers/mihomo
+        script: |
+          set -eu
+          helper="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/mihomo"
+          mkdir -p "$(dirname "$helper")"
+          install -m 755 "$SRCROOT/.generated/mihomo" "$helper"
+          if [ "${CODE_SIGNING_ALLOWED:-NO}" = YES ] && [ -n "${EXPANDED_CODE_SIGN_IDENTITY:-}" ]; then
+            codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" "$helper"
+          fi
+  BiuIOS:
+    type: application
+    platform: iOS
+    sources:
+      - Shared
+      - App
+      - path: .generated/Common
+        buildPhase: resources
+      - path: .generated/IOSAssets.xcassets
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.personaltunnel.biu
+        PRODUCT_NAME: biu
+        CODE_SIGN_ENTITLEMENTS: Biu.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+    info:
+      path: .generated/IOS-Info.plist
+      properties:
+        CFBundleDisplayName: biu
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    dependencies:
+      - package: Yams
+      - target: BiuPacketTunnel
+        embed: true
+      - framework: .generated/BiuCore.xcframework
+        embed: false
+      - sdk: libresolv.tbd
+      - sdk: NetworkExtension.framework
+      - sdk: Security.framework
+  BiuPacketTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - PacketTunnel
+      - Shared/Wire.swift
+      - Shared/MihomoController.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: net.personaltunnel.biu.packet-tunnel
+        CODE_SIGN_ENTITLEMENTS: Biu.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+    info:
+      path: .generated/Tunnel-Info.plist
+      properties:
+        CFBundleDisplayName: biu Packet Tunnel
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+    dependencies:
+      - framework: .generated/BiuCore.xcframework
+        embed: false
+      - sdk: libresolv.tbd
+      - sdk: NetworkExtension.framework
+      - sdk: Security.framework
+schemes:
+  BiuMac:
+    build:
+      targets:
+        BiuMac: all
+  BiuIOS:
+    build:
+      targets:
+        BiuIOS: all

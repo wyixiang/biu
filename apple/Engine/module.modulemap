@@ -1,0 +1,4 @@
+module BiuCore {
+    header "BiuCore.h"
+    export *
+}

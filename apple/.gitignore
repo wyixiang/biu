@@ -1,0 +1,5 @@
+.generated/
+biu.xcodeproj/
+DerivedData/
+*.xcarchive
+*.ipa
