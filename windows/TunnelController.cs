@@ -761,6 +761,22 @@ internal sealed class TunnelController : IDisposable
                 LogPathProbe(roundId, promptedBy, trigger, measuredMember, 2, second, "active_node");
                 if (second.Passed) return;
                 nextPathCheck = DateTimeOffset.Now.AddMinutes(1);
+
+                if (!StillChecking(current, currentNode, measuredMember) || version != profileVersion || Busy) return;
+                runningNodeCheck = kind;
+                var knownReachable = nodes.Where(name => name != measuredMember &&
+                    NodeResults.GetValueOrDefault(name)?.LatencyMs is > 0).ToArray();
+                var shortlist = optimizer.TopCandidates(knownReachable, NodeResults, active: null);
+                var quickReplacement = await VerifyReplacement(current, roundId, promptedBy, trigger,
+                    shortlist, "cached_replacement_node", pending.Token);
+                pending.Token.ThrowIfCancellationRequested();
+                if (!StillChecking(current, currentNode, measuredMember) || version != profileVersion || Busy) return;
+
+                diagnostics.Write("node_recovery_shortlist", new { roundId, trigger, candidateCount = shortlist.Length,
+                    proposed = TunnelDiagnostics.Node(quickReplacement),
+                    outcome = quickReplacement is not null ? "verified" : "fall_back_to_full_check" });
+                if (quickReplacement is not null && await ApplySwitch(quickReplacement, "active_transfer_failed", DateTimeOffset.Now))
+                    return;
             }
             pending.Token.ThrowIfCancellationRequested();
             runningNodeCheck = kind;
@@ -818,8 +834,13 @@ internal sealed class TunnelController : IDisposable
             var decision = optimizer.Evaluate(pool, currentNode, now, settings, checkActivePath ? measuredMember : null);
             if (checkActivePath && measuredMember is not null)
             {
-                var replacement = await VerifyReplacement(current, roundId, promptedBy, trigger, measuredMember,
-                    pool, decision.SwitchTo, pending.Token);
+                var rankedReplacements = pool.Where(sample => sample.Name != measuredMember)
+                    .OrderByDescending(sample => sample.Name == decision.SwitchTo)
+                    .ThenByDescending(sample => sample.DownloadMbps is > 0)
+                    .ThenBy(sample => sample.LatencyMs ?? int.MaxValue)
+                    .Take(MaxRecoveryProbes).Select(sample => sample.Name);
+                var replacement = await VerifyReplacement(current, roundId, promptedBy, trigger,
+                    rankedReplacements, "replacement_node", pending.Token);
                 pending.Token.ThrowIfCancellationRequested();
                 if (!StillChecking(current, currentNode, measuredMember) || version != profileVersion || Busy)
                 {
@@ -833,29 +854,37 @@ internal sealed class TunnelController : IDisposable
                 schedule.RecheckAt(DateTimeOffset.Now + retry);
             LogNodeRound(roundId, trigger, measuredMember, samples, decision.Reason, decision.SwitchTo);
             if (decision.SwitchTo is { } node)
+                await ApplySwitch(node, decision.Reason, now);
+
+            async Task<bool> ApplySwitch(string replacement, string reason, DateTimeOffset switchedAt)
             {
                 var switched = await Run("正在应用自动选节点结果…", async () =>
                 {
-                    if (node == CoreSession.Blocked) await current.BlockTunnelConnections();
-                    else await current.Select(node, pending.Token);
-                    activeNode = node;
-                    optimizer.Switched(node, now);
-                    return Result(true, node == CoreSession.Blocked ? RegionUnavailable()
-                        : node == CoreSession.Automatic ? "暂时使用自动后备节点。" : $"自动选择 · {node}");
+                    if (replacement == CoreSession.Blocked) await current.BlockTunnelConnections();
+                    else await current.Select(replacement, pending.Token);
+                    activeNode = replacement;
+                    optimizer.Switched(replacement, switchedAt);
+                    return Result(true, replacement == CoreSession.Blocked ? RegionUnavailable()
+                        : replacement == CoreSession.Automatic ? "暂时使用自动后备节点。" : $"自动选择 · {replacement}");
                 }, "暂时无法应用自动选节点结果。");
-                diagnostics.Write("node_switch", new { roundId, trigger, reason = decision.Reason,
+                diagnostics.Write("node_switch", new { roundId, trigger, reason,
                     outcome = switched.Ok ? "applied" : "failed", previous = TunnelDiagnostics.Node(measuredMember ?? currentNode),
-                    requested = TunnelDiagnostics.Node(node), current = TunnelDiagnostics.Node(activeNode), region = optimizer.Region });
-                if (switched.Ok && awaitingSubscriptionRecovery && node is not (CoreSession.Blocked or CoreSession.Automatic))
+                    requested = TunnelDiagnostics.Node(replacement), current = TunnelDiagnostics.Node(activeNode), region = optimizer.Region });
+                if (!switched.Ok) return false;
+                if (awaitingSubscriptionRecovery && replacement is not (CoreSession.Blocked or CoreSession.Automatic))
                 {
                     awaitingSubscriptionRecovery = false;
                     RecordSubscriptionEvent("已使用新订阅中的可用节点恢复代理");
                 }
-                else if (switched.Ok && checkActivePath && node != measuredMember)
-                    RecordSubscriptionEvent($"当前节点连续传输失败 · 已切换到 {TunnelDiagnostics.Node(node)}");
-                if (switched.Ok && checkActivePath)
-                    await LogTrafficProxyProbe(current, roundId, promptedBy, trigger, node,
+                else if (checkActivePath && replacement != measuredMember)
+                    RecordSubscriptionEvent($"当前节点连续传输失败 · 已切换到 {TunnelDiagnostics.Node(replacement)}");
+                if (checkActivePath)
+                {
+                    nextPathCheck = DateTimeOffset.Now + ActivePathCheckInterval;
+                    await LogTrafficProxyProbe(current, roundId, promptedBy, trigger, replacement,
                         "traffic_proxy_after_switch", pending.Token);
+                }
+                return true;
             }
         }
         catch (OperationCanceledException) when (pending.IsCancellationRequested) { }
@@ -882,20 +911,16 @@ internal sealed class TunnelController : IDisposable
         selectedNode == CoreSession.Automatic && State.ActiveNode == member;
 
     async Task<string?> VerifyReplacement(CoreSession current, Guid roundId, Guid? promptedBy, string trigger,
-        string measuredMember, NodeMeasurement[] samples, string? proposed, CancellationToken token)
+        IEnumerable<string> candidates, string path, CancellationToken token)
     {
         // The same transfer that failed on the active node must work on the replacement.
-        var candidates = samples.Where(sample => sample.Name != measuredMember && optimizer.Matches(sample.Name))
-            .OrderByDescending(sample => sample.Name == proposed)
-            .ThenByDescending(sample => sample.DownloadMbps is > 0)
-            .ThenBy(sample => sample.LatencyMs ?? int.MaxValue)
-            .Take(MaxRecoveryProbes);
         int attempt = 0;
-        foreach (var candidate in candidates)
+        foreach (var node in candidates)
         {
-            var result = await NodeOptimizer.ProbeTransfer(current, candidate.Name, token);
-            LogPathProbe(roundId, promptedBy, trigger, candidate.Name, ++attempt, result, "replacement_node");
-            if (result.Passed) return candidate.Name;
+            token.ThrowIfCancellationRequested();
+            var result = await NodeOptimizer.ProbeTransfer(current, node, token);
+            LogPathProbe(roundId, promptedBy, trigger, node, ++attempt, result, path);
+            if (result.Passed) return node;
         }
         return null;
     }
