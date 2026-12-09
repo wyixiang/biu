@@ -105,12 +105,17 @@ final class Core implements AutoCloseable {
             for (int i = 0; i < 55; i++) {
                 if (!alive()) break;
                 try {
-                    if (nodes().size() < 2) throw new IllegalArgumentException("没有读取到节点。请导入 ClashMeta YAML。");
-                    return;
+                    if (tun == null || tunActive()) {
+                        // The controller starts before Mihomo loads file-based providers.
+                        if (nodes().size() > 1) return;
+                        controllerFailure = "订阅未加载出可用节点";
+                    } else {
+                        controllerFailure = "Android VPN 隧道未启动";
+                    }
                 } catch (IOException error) {
                     controllerFailure = error.getClass().getSimpleName();
-                    Thread.sleep(150);
                 }
+                Thread.sleep(150);
             }
             throw new IOException("Mihomo 未就绪（" + startupStatus(startupLog, controllerFailure) + "）。");
         } catch (Exception | LinkageError e) {
@@ -124,6 +129,11 @@ final class Core implements AutoCloseable {
 
     private static String[] command(File executable, File home, File config) {
         return new String[]{executable.getPath(), "-d", home.getPath(), "-f", config.getPath()};
+    }
+
+    private boolean tunActive() throws Exception {
+        var settings = api("GET", "configs", null).optJSONObject("tun");
+        return settings != null && settings.optBoolean("enable");
     }
 
     private String startupStatus(File output, String controllerFailure) {

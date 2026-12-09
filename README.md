@@ -147,16 +147,16 @@ Windows 工程已通过编译，Android APK 已编译并签名。
 
 准备切换版本时，在旧版选择「保留连接并退出」，再打开脚本输出目录里的 `PersonalTunnel.exe`。首次从没有此功能的版本升级时，需要退出旧版后打开新版并重连。
 
-Android 使用 JDK 17 或更新版本、Android SDK Platform 34、Build Tools 34.0.0、D8 8.4.22、JNA 5.18.1 AAR、Mihomo ARM64 和 MetaCubeX 的两份 Geo 数据。日常自用可用脚本生成的本地调试签名。后续更新需要保留同一个密钥。
+Android 使用 JDK 17 或更新版本、Android SDK Platform 34、Build Tools 34.0.0、D8 8.4.22、Go 1.26.4 或更新版本、JNA 5.18.1 AAR 和 MetaCubeX 的两份 Geo 数据。构建脚本使用 `apple/Engine/go.mod` 锁定的 Mihomo 源码，Android 应用分流由系统 VPN 接口配置。构建默认生成 ARM64 APK。构建 x86_64 需要 Android NDK，传入 `-Abi x86_64 -AndroidNdk <目录>`。日常自用可用脚本生成的本地调试签名。后续更新需要保留同一个密钥。
 
 ```powershell
-.\android\build.ps1 -JnaAar .\jna-5.18.1.aar -MihomoArm64 .\mihomo-android-arm64-v8-v1.19.34.gz -GeoIp .\GeoIP.dat -GeoSite .\GeoSite.dat
+.\android\build.ps1 -JnaAar .\jna-5.18.1.aar -GeoIp .\GeoIP.dat -GeoSite .\GeoSite.dat
 ```
 
 ## 上游项目
 
 - 悠兔文档中心推荐的第三方客户端是 [Clash Party](https://github.com/mihomo-party-org/clash-party) 和 [Clash Meta for Android](https://github.com/MetaCubeX/ClashMetaForAndroid)。
-- 内核取自 [Mihomo v1.19.34 发布页](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.34)，对应 [Mihomo 源码](https://github.com/MetaCubeX/mihomo/tree/v1.19.34) 和 [GPL-3.0 许可证](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/LICENSE)。
+- 内核基于 [Mihomo v1.19.34 源码](https://github.com/MetaCubeX/mihomo/tree/v1.19.34)，按 [GPL-3.0 许可证](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/LICENSE) 提供。
 - 地区分流数据来自 [MetaCubeX meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)。下载测速使用 [Cloudflare Speedtest](https://github.com/cloudflare/speedtest) 的测试文件。
 - Android 使用 [JNA 5.18.1](https://github.com/java-native-access/jna/tree/5.18.1) 调用本机进程 API，[Android AAR](https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.18.1/jna-5.18.1.aar) 由 Maven Central 发布。
 - [.NET Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0)。
