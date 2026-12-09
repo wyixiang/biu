@@ -24,6 +24,22 @@ struct BiuApp: App {
     #endif
 
     var body: some Scene {
+        #if os(macOS)
+        mainWindow.defaultSize(width: 760, height: 620)
+        MenuBarExtra("biu", systemImage: "network") {
+            Text(model.activeNode ?? (model.state == .connected ? model.mode.label : "未连接"))
+            Button("打开 biu") { openWindow(id: "main"); NSApplication.shared.activate(ignoringOtherApps: true) }
+            Button(model.state == .connected ? "断开连接" : "连接") { Task { await model.toggle() } }
+                .disabled(model.profile == nil || model.state == .connecting || model.state == .disconnecting)
+            Divider()
+            Button("退出 biu") { NSApplication.shared.terminate(nil) }
+        }
+        #else
+        mainWindow
+        #endif
+    }
+
+    private var mainWindow: some Scene {
         WindowGroup("biu", id: "main") {
             BiuRoot(model: model)
                 .task {
@@ -33,17 +49,6 @@ struct BiuApp: App {
                     await model.load()
                 }
         }
-        #if os(macOS)
-        .defaultSize(width: 760, height: 620)
-        MenuBarExtra("biu", systemImage: "network") {
-            Text(model.activeNode ?? (model.state == .connected ? model.mode.label : "未连接"))
-            Button("打开 biu") { openWindow(id: "main"); NSApplication.shared.activate(ignoringOtherApps: true) }
-            Button(model.state == .connected ? "断开连接" : "连接") { Task { await model.toggle() } }
-                .disabled(model.profile == nil || model.state == .connecting || model.state == .disconnecting)
-            Divider()
-            Button("退出 biu") { NSApplication.shared.terminate(nil) }
-        }
-        #endif
     }
 }
 
