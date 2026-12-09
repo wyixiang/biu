@@ -39,7 +39,10 @@ import java.io.InputStream;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -64,13 +67,15 @@ public final class MainActivity extends Activity {
     final Button[] navigation = new Button[4];
     final Button[] quickModes = new Button[4];
     final EnumMap<NodeRegion, Button> nodeFilters = new EnumMap<>(NodeRegion.class);
+    final Map<String, NodeRow> nodeViews = new LinkedHashMap<>();
     TextView title, connection, active, connectionNote, download, upload, remaining, policy;
-    TextView nodeHeading, profileName, profileDetails, profileQuota, dates, profileNotice, ruleNotice, logNotice;
+    TextView nodeHeading, emptyNodes, profileName, profileDetails, profileQuota, dates, profileNotice, ruleNotice, logNotice;
     LinearLayout nodeRows, eventRows;
     ProgressBar quotaProgress;
     Button power, measure, sortNodes, manageMode, add, importFile, update, loadRules, sync, export, merge;
     EditText search;
     int page, savedCount;
+    List<String> shownNames = Collections.emptyList();
     boolean busy, orderByDelay;
     NodeRegion nodeRegion = NodeRegion.ALL;
     long startingUntil;
@@ -208,7 +213,7 @@ public final class MainActivity extends Activity {
         nodeHeading = text("", 14, MUTED, false);
         controls.addView(nodeHeading);
         var buttons = row();
-        measure = action("测节点延迟", true, this::measureNodes);
+        measure = action("测试节点", true, this::measureNodes);
         sortNodes = action("按延迟排序", false, () -> {
             orderByDelay = !orderByDelay;
             shownNodes = null;
@@ -239,6 +244,9 @@ public final class MainActivity extends Activity {
         });
         put(controls, search, 10);
         nodeRows = card(parent, WHITE);
+        emptyNodes = text("", 14, MUTED, false);
+        emptyNodes.setVisibility(View.GONE);
+        nodeRows.addView(emptyNodes);
     }
 
     void buildProfiles(LinearLayout parent) {
@@ -497,7 +505,7 @@ public final class MainActivity extends Activity {
         merge.setEnabled(!busy);
         boolean measuring = state.measuring || NodeLatencyCheck.runningOffline() || (progress != null && progress.measuring);
         measure.setEnabled(exists && !busy && !starting && !measuring);
-        measure.setText(measuring ? "正在测速…" : "测节点延迟");
+        measure.setText(measuring ? "正在测速…" : "测试节点");
         sortNodes.setText(orderByDelay ? "按订阅排序" : "按延迟排序");
         nodeHeading.setText(progress != null ? progress.message
             : state.connected ? (direct ? "直连模式  ·  " : "") + count + " 个节点  ·  " + state.message
@@ -534,53 +542,106 @@ public final class MainActivity extends Activity {
 
     void renderNodes(TunnelService.Status state, NodeLatencyCheck.Report progress) {
         if (nodeRows == null) return;
+        var names = !state.nodes.isEmpty() ? state.nodes : progress == null ? Collections.<String>emptyList() : progress.nodes;
         if (shownProbe == progress && shownNodes != null && shownNodes.connected == state.connected &&
-            shownNodes.nodes.equals(state.nodes) &&
-            shownNodes.latencies.equals(state.latencies) && shownNodes.selection.equals(state.selection) &&
+            shownNames.equals(names) &&
+            shownNodes.latencies.equals(state.latencies) && shownNodes.downloads.equals(state.downloads) &&
+            shownNodes.selection.equals(state.selection) &&
             shownNodes.activeNode.equals(state.activeNode) && shownNodes.routingMode.equals(state.routingMode)) return;
         shownNodes = state;
         shownProbe = progress;
-        var names = state.nodes.isEmpty() && progress != null ? progress.nodes : state.nodes;
-        var latencies = new java.util.LinkedHashMap<>(state.latencies);
+        shownNames = names;
+        var latencies = new LinkedHashMap<>(state.latencies);
+        var downloads = new LinkedHashMap<>(state.downloads);
         if (progress != null) latencies.putAll(progress.latencies);
-        nodeRows.removeAllViews();
+        if (progress != null) downloads.putAll(progress.downloads);
         var filtered = new ArrayList<String>();
         for (String name : names) {
             if (nodeRegion.matches(name) && nodeLabel(name).toLowerCase(Locale.ROOT).contains(filter)) filtered.add(name);
         }
         if (orderByDelay) filtered.sort((a, b) -> Integer.compare(latencyOrder(latencies, a), latencyOrder(latencies, b)));
+        var visibleNames = new HashSet<>(filtered);
+        for (var rows = nodeViews.entrySet().iterator(); rows.hasNext();) {
+            var old = rows.next();
+            if (visibleNames.contains(old.getKey())) continue;
+            nodeRows.removeView(old.getValue().view);
+            rows.remove();
+        }
+        emptyNodes.setVisibility(filtered.isEmpty() ? View.VISIBLE : View.GONE);
         if (filtered.isEmpty()) {
-            String empty = names.isEmpty() ? "暂无节点结果" : nodeRegion == NodeRegion.ALL ? "没有匹配的节点"
-                : nodeRegion == NodeRegion.JAPAN ? "没有匹配的日本节点" : "没有匹配的美国节点";
-            nodeRows.addView(text(empty, 14, MUTED, false));
+            emptyNodes.setText(names.isEmpty() ? "暂无节点结果" : nodeRegion == NodeRegion.ALL ? "没有匹配的节点"
+                : nodeRegion == NodeRegion.JAPAN ? "没有匹配的日本节点" : "没有匹配的美国节点");
             return;
         }
-        for (String name : filtered) {
+        for (int index = 0; index < filtered.size(); index++) {
+            String name = filtered.get(index);
             boolean selected = name.equals(state.selection);
             boolean inUse = name.equals(state.activeNode) && !"direct".equals(state.routingMode);
-            var entry = row();
-            entry.setGravity(Gravity.CENTER_VERTICAL);
-            entry.setMinimumHeight(dp(49));
-            entry.setPadding(dp(10), dp(7), dp(10), dp(7));
-            var labels = column();
-            labels.addView(text(nodeLabel(name), 14, BLACK, selected || inUse));
-            if (selected || inUse) labels.addView(text(inUse ? "当前使用" : "已选择", 12, GREEN, false));
-            entry.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
-            Integer delay = latencies.get(name);
-            String detail = Core.AUTOMATIC.equals(name) ? "自动" : delay != null ? delay > 0 ? delay + " ms" : "失败"
-                : progress != null && progress.testing.contains(name) ? "正在测"
-                : progress != null && progress.measuring && progress.nodes.contains(name) ? "排队中" : "未测";
-            var status = text(detail, 13, inUse ? GREEN : MUTED, inUse);
-            status.setPadding(dp(8), 0, 0, 0);
-            entry.addView(status);
-            entry.setBackground(ripple(selected || inUse ? SOFT : WHITE));
-            entry.setSelected(selected);
-            entry.setContentDescription(nodeLabel(name) + "，" + detail + (selected ? "，已选择" : ""));
-            if (state.connected) {
-                entry.setFocusable(true);
-                entry.setOnClickListener(view -> command(TunnelService.SWITCH, "node", name));
+            var entry = nodeViews.computeIfAbsent(name, NodeRow::new);
+            int position = nodeRows.indexOfChild(entry.view);
+            if (position != index + 1) {
+                if (position >= 0) nodeRows.removeViewAt(position);
+                nodeRows.addView(entry.view, index + 1);
             }
-            put(nodeRows, entry, 3);
+            entry.update(state.connected, selected, inUse, latencyDetail(name, latencies.get(name), progress),
+                Core.AUTOMATIC.equals(name) ? "" : downloadDetail(downloads.get(name)));
+        }
+    }
+
+    private final class NodeRow {
+        final LinearLayout view = row();
+        final TextView title, badge, latency, speed;
+        boolean highlighted, active;
+
+        NodeRow(String name) {
+            view.setGravity(Gravity.CENTER_VERTICAL);
+            view.setMinimumHeight(dp(49));
+            view.setPadding(dp(10), dp(7), dp(10), dp(7));
+            var labels = column();
+            title = text(nodeLabel(name), 14, BLACK, false);
+            badge = text("", 12, GREEN, false);
+            badge.setVisibility(View.GONE);
+            labels.addView(title);
+            labels.addView(badge);
+            view.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
+            var metrics = column();
+            metrics.setGravity(Gravity.END);
+            metrics.setPadding(dp(8), 0, 0, 0);
+            latency = text("", 13, MUTED, false);
+            speed = text("", 12, MUTED, false);
+            speed.setVisibility(View.GONE);
+            metrics.addView(latency);
+            metrics.addView(speed);
+            view.addView(metrics);
+            view.setBackground(ripple(WHITE));
+            view.setOnClickListener(clicked -> command(TunnelService.SWITCH, "node", name));
+            var slot = new LinearLayout.LayoutParams(-1, -2);
+            slot.topMargin = dp(3);
+            view.setLayoutParams(slot);
+        }
+
+        void update(boolean connected, boolean selected, boolean inUse, String delay, String download) {
+            if (highlighted != (selected || inUse)) {
+                highlighted = selected || inUse;
+                title.setTypeface(highlighted ? Typeface.create("sans-serif-medium", Typeface.NORMAL) : Typeface.DEFAULT);
+                view.setBackground(ripple(highlighted ? SOFT : WHITE));
+            }
+            if (active != inUse) {
+                active = inUse;
+                latency.setTextColor(inUse ? GREEN : MUTED);
+                latency.setTypeface(inUse ? Typeface.create("sans-serif-medium", Typeface.NORMAL) : Typeface.DEFAULT);
+            }
+            String marker = inUse ? "当前使用" : selected ? "已选择" : "";
+            if (!marker.contentEquals(badge.getText())) showMessage(badge, marker);
+            if (!delay.contentEquals(latency.getText())) latency.setText(delay);
+            if (!download.contentEquals(speed.getText())) showMessage(speed, download);
+            view.setSelected(selected);
+            view.setFocusable(connected);
+            view.setClickable(connected);
+            String description = title.getText() + "，" + delay + (download.isEmpty() ? "" : "，" + download)
+                + (marker.isEmpty() ? "" : "，" + marker);
+            if (!description.contentEquals(view.getContentDescription() == null ? "" : view.getContentDescription()))
+                view.setContentDescription(description);
         }
     }
 
@@ -1043,6 +1104,22 @@ public final class MainActivity extends Activity {
         if (Core.AUTOMATIC.equals(name)) return 0;
         int delay = latencies.getOrDefault(name, 0);
         return delay > 0 ? delay : Integer.MAX_VALUE;
+    }
+    private static String latencyDetail(String name, Integer delay, NodeLatencyCheck.Report progress) {
+        if (Core.AUTOMATIC.equals(name)) return "自动";
+        if (progress != null && progress.measuring && progress.nodes.contains(name) && !progress.latencies.containsKey(name))
+            return progress.testing.contains(name) ? "正在测" : "排队中";
+        return delay == null ? "未测" : delay > 0 ? delay + " ms" : "失败";
+    }
+    private static String downloadDetail(NodeLatencyCheck.Download sample) {
+        if (sample == null) return "下载未测";
+        switch (sample.state) {
+            case DONE: return String.format(Locale.ROOT, "↓ %.2f Mbps", sample.mbps);
+            case SKIPPED: return "下载未入围";
+            case QUEUED: return "下载排队中";
+            case TESTING: return "正在测下载";
+            default: return "下载失败";
+        }
     }
     static String amount(long bytes) { return String.format(Locale.CHINA, "%.1f GiB", bytes / 1073741824d); }
     static String rate(long bytes) {

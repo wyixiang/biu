@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -42,6 +43,8 @@ final class Core implements AutoCloseable {
     final String diagnosticSecret;
     final int diagnosticPort;
     final Map<String, List<String>> routingModes;
+    private final int[] downloadPorts;
+    private final String downloadPrefix = "biu-download-" + UUID.randomUUID() + "-";
     private Process auxiliaryProcess;
     private String exitStatus = "";
     int pid;
@@ -73,6 +76,15 @@ final class Core implements AutoCloseable {
     }
 
     Core(Context context, File profile, ParcelFileDescriptor tun, VpnSettings.Network options) throws Exception {
+        this(context, profile, tun, options, false);
+    }
+
+    Core(Context context, File profile, boolean testDownloads) throws Exception {
+        this(context, profile, null, VpnSettings.network(context), testDownloads);
+    }
+
+    private Core(Context context, File profile, ParcelFileDescriptor tun, VpnSettings.Network options,
+                 boolean testDownloads) throws Exception {
         File executable = new File(context.getApplicationInfo().nativeLibraryDir, "libmihomo.so");
         if (!executable.canExecute()) throw new IOException("缺少 Android Mihomo 内核。");
         File home = context.getFilesDir();
@@ -83,12 +95,12 @@ final class Core implements AutoCloseable {
         secret = android.util.Base64.encodeToString(random, android.util.Base64.NO_WRAP);
         randomSource.nextBytes(random);
         diagnosticSecret = android.util.Base64.encodeToString(random, android.util.Base64.NO_WRAP);
-        InetAddress loopback = InetAddress.getByName("127.0.0.1");
-        try (var listener = new ServerSocket(0, 1, loopback);
-             var diagnostics = tun == null ? null : new ServerSocket(0, 1, loopback)) {
-            controller = listener.getLocalPort();
-            diagnosticPort = diagnostics == null ? 0 : diagnostics.getLocalPort();
-        }
+        downloadPorts = new int[testDownloads ? NodeDownload.WORKERS : 0];
+        int controlPorts = tun == null ? 1 : 2;
+        int[] ports = loopbackPorts(controlPorts + downloadPorts.length);
+        controller = ports[0];
+        diagnosticPort = tun == null ? 0 : ports[1];
+        System.arraycopy(ports, controlPorts, downloadPorts, 0, downloadPorts.length);
 
         File config = File.createTempFile("runtime-", ".json", home);
         File startupLog = null;
@@ -129,6 +141,23 @@ final class Core implements AutoCloseable {
 
     private static String[] command(File executable, File home, File config) {
         return new String[]{executable.getPath(), "-d", home.getPath(), "-f", config.getPath()};
+    }
+
+    private static int[] loopbackPorts(int count) throws IOException {
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        var sockets = new ArrayList<ServerSocket>(count);
+        var ports = new int[count];
+        try {
+            for (int index = 0; index < count; index++) {
+                var socket = new ServerSocket(0, 1, loopback);
+                sockets.add(socket);
+                ports[index] = socket.getLocalPort();
+            }
+            return ports;
+        } finally {
+            for (var socket : sockets) try { socket.close(); }
+            catch (IOException ignored) { }
+        }
     }
 
     private boolean tunActive() throws Exception {
@@ -247,9 +276,20 @@ final class Core implements AutoCloseable {
         value.put("profile", new JSONObject().put("store-selected", false));
         var provider = new JSONObject().put("type", "file").put("path", profile).put("exclude-filter", NOTICE);
         value.put("proxy-providers", new JSONObject().put(PROVIDER, provider));
-        value.put("proxy-groups", new JSONArray().put(
+        var groups = new JSONArray().put(
             new JSONObject().put("name", "Tunnel").put("type", "select")
-                .put("use", array(PROVIDER))));
+                .put("use", array(PROVIDER)));
+        var tunnels = new JSONArray();
+        for (int slot = 0; slot < downloadPorts.length; slot++) {
+            String group = downloadPrefix + slot;
+            groups.put(new JSONObject().put("name", group).put("type", "select")
+                .put("proxies", array("REJECT")).put("use", array(PROVIDER)));
+            tunnels.put(new JSONObject().put("network", array("tcp"))
+                .put("address", "127.0.0.1:" + downloadPorts[slot]).put("target", NodeDownload.HOST + ":443")
+                .put("proxy", group));
+        }
+        value.put("proxy-groups", groups);
+        if (tunnels.length() > 0) value.put("tunnels", tunnels);
         var rules = array(tun ? "MATCH,REJECT" : "MATCH,Tunnel");
         for (var entry : routingModes.values()) for (String rule : entry) rules.put(rule);
         value.put("rules", rules);
@@ -306,6 +346,17 @@ final class Core implements AutoCloseable {
 
     void select(String node) throws Exception {
         api("PUT", "proxies/Tunnel", new JSONObject().put("name", node).toString());
+    }
+
+    double download(int slot, String node, java.util.concurrent.ScheduledExecutorService deadlines) throws Exception {
+        String path = "proxies/" + downloadPrefix + slot;
+        api("PUT", path, new JSONObject().put("name", node).toString());
+        try {
+            return NodeDownload.measure(downloadPorts[slot], deadlines);
+        } finally {
+            try { api("PUT", path, "{\"name\":\"REJECT\"}"); }
+            catch (Exception ignored) { }
+        }
     }
 
     int delay(String node) throws Exception {
