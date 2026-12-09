@@ -13,6 +13,7 @@ import (
 	"github.com/metacubex/mihomo/hub"
 	"github.com/metacubex/mihomo/hub/executor"
 	"github.com/metacubex/mihomo/hub/route"
+	"github.com/metacubex/mihomo/listener"
 	singtun "github.com/metacubex/mihomo/listener/sing_tun"
 	"github.com/metacubex/mihomo/tunnel"
 )
@@ -124,6 +125,7 @@ func releaseEngine() {
 	}
 	route.ReCreateServer(&route.Config{})
 	tunnel.OnSuspend()
+	listener.PatchTunnel(nil, tunnel.Tunnel)
 	executor.Shutdown()
 	// Mihomo stops its controller on a separate goroutine.
 	deadline := time.Now().Add(time.Second)

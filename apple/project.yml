@@ -42,6 +42,7 @@ targets:
     dependencies:
       - package: Yams
       - sdk: SystemConfiguration.framework
+      - sdk: Network.framework
       - sdk: Security.framework
     postBuildScripts:
       - name: Install Mihomo helper
@@ -91,6 +92,7 @@ targets:
         embed: false
       - sdk: libresolv.tbd
       - sdk: NetworkExtension.framework
+      - sdk: Network.framework
       - sdk: Security.framework
   BiuPacketTunnel:
     type: app-extension
@@ -99,6 +101,7 @@ targets:
       - PacketTunnel
       - Shared/Wire.swift
       - Shared/MihomoController.swift
+      - Shared/NodeDownloadProbe.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: net.personaltunnel.biu.packet-tunnel
@@ -122,6 +125,7 @@ targets:
         embed: false
       - sdk: libresolv.tbd
       - sdk: NetworkExtension.framework
+      - sdk: Network.framework
       - sdk: Security.framework
 schemes:
   BiuMac:

@@ -223,7 +223,7 @@ struct NodePanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Button(model.testing ? "正在测…" : "测节点延迟") { Task { await model.measure() } }
+                Button(model.testing ? "正在测速…" : "测试节点") { Task { await model.measure() } }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.profile == nil || model.testing || model.working || model.state == .connecting || model.state == .disconnecting)
                 Button(latencyOrder ? "恢复默认排序" : "按延迟排序") { latencyOrder.toggle() }
@@ -251,7 +251,12 @@ struct NodePanel: View {
                 } else if model.selection == name {
                     Text("已选择").font(.caption).foregroundStyle(.secondary)
                 }
-                if !name.isEmpty { Text(latency(name)).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
+                if !name.isEmpty {
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Text(latency(name))
+                        Text(download(name))
+                    }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
             }.padding(.vertical, 5).contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(model.testing || model.working || model.state == .connecting || model.state == .disconnecting)
     }
@@ -263,6 +268,17 @@ struct NodePanel: View {
         case .queued: return "排队中"
         case .testing: return "正在测"
         default: return "失败"
+        }
+    }
+
+    private func download(_ name: String) -> String {
+        guard let sample = model.metadata[name], let status = sample.downloadStatus else { return "下载未测" }
+        switch status {
+        case .done: return sample.downloadMbps.map { "↓ \($0.formatted(.number.precision(.fractionLength(2)))) Mbps" } ?? "下载失败"
+        case .queued: return "下载排队中"
+        case .testing: return "正在测下载"
+        case .failed: return "下载失败"
+        case .skipped: return "下载未入围"
         }
     }
 }

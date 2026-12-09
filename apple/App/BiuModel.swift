@@ -142,7 +142,7 @@ final class BiuModel: ObservableObject {
             state = .connected
             message = ""
             monitor(created)
-            if selection.isEmpty && created.preferred != nil && created.routing != .direct { await measure() }
+            if selection.isEmpty && created.preferred != nil && created.routing != .direct { await measure(includeDownloads: false) }
         } catch {
             try? await driver.stop()
             resetLink(root: root)
@@ -171,18 +171,19 @@ final class BiuModel: ObservableObject {
             selection = name
             defaults.set(name, forKey: "selection")
         }
-        if selection.isEmpty && state == .connected { await measure() }
+        if selection.isEmpty && state == .connected { await measure(includeDownloads: false) }
     }
 
-    func measure() async {
+    func measure(includeDownloads: Bool = true) async {
         guard !testing, !working, state == .connected || state == .disconnected,
               let root, let file = profileFile, let profile else { return }
         testing = true
         defer { testing = false }
-        metadata = Dictionary(uniqueKeysWithValues: profile.names.map { ($0, NodeSample(name: $0, status: .queued)) })
+        queueSamples(profile.names, keepDownloads: !includeDownloads)
         do {
             if let descriptor, state == .connected {
-                try await scan(MihomoController(descriptor: descriptor), canSwitch: descriptor.routing != .direct)
+                try await scan(MihomoController(descriptor: descriptor), canSwitch: descriptor.routing != .direct,
+                               includeDownloads: includeDownloads)
             } else {
                 let probe = try BiuConfiguration.prepare(root: root, profile: file, shared: ruleText(), mode: .global,
                                                          selection: "", preferred: nil)
@@ -197,7 +198,7 @@ final class BiuModel: ObservableObject {
                 let engine = try PlatformTunnel.launch(probe, root: root)
                 defer { if engine.isRunning { engine.terminate() } }
                 #endif
-                try await scan(MihomoController(descriptor: probe), canSwitch: false)
+                try await scan(MihomoController(descriptor: probe), canSwitch: false, includeDownloads: includeDownloads)
             }
         } catch {
             metadata = [:]
@@ -205,16 +206,44 @@ final class BiuModel: ObservableObject {
         }
     }
 
-    private func scan(_ controller: MihomoController, canSwitch: Bool) async throws {
+    private func queueSamples(_ names: [String], keepDownloads: Bool) {
+        metadata = Dictionary(uniqueKeysWithValues: names.map { name in
+            var sample = NodeSample(name: name, status: .queued)
+            if keepDownloads {
+                sample.downloadMbps = metadata[name]?.downloadMbps
+                sample.downloadStatus = metadata[name]?.downloadStatus
+            }
+            return (name, sample)
+        })
+    }
+
+    private func scan(_ controller: MihomoController, canSwitch: Bool, includeDownloads: Bool) async throws {
         let names = try await controller.waitForNodes()
-        metadata = Dictionary(uniqueKeysWithValues: names.map { ($0, NodeSample(name: $0, status: .queued)) })
-        let results = await controller.scan(names) { self.metadata[$0.name] = $0 }
+        let active = canSwitch && includeDownloads ? (try? await controller.selected()) ?? activeNode : nil
+        queueSamples(names, keepDownloads: !includeDownloads)
+        message = "正在测试节点延迟…"
+        let results = await controller.scan(names) { sample in
+            var updated = sample
+            updated.downloadMbps = self.metadata[sample.name]?.downloadMbps
+            updated.downloadStatus = self.metadata[sample.name]?.downloadStatus
+            self.metadata[sample.name] = updated
+        }
+        try Task.checkCancellation()
+        var summary = "延迟 \(results.filter { $0.latency != nil }.count) / \(names.count) 成功"
+        if includeDownloads {
+            message = "正在测试下载 · 延迟前 30% 和当前节点"
+            if let report = await controller.scanDownloads(results, active: active, progress: { self.metadata[$0.name] = $0 }) {
+                summary += " · 下载 \(report.succeeded) / \(report.total) 成功"
+            } else {
+                summary += " · 重连后可测下载"
+            }
+        }
         try Task.checkCancellation()
         if let node = MihomoController.preferred(results, current: selection.isEmpty ? activeNode : nil) {
             defaults.set(node, forKey: "preferred")
             if selection.isEmpty && canSwitch { try await controller.select(node); activeNode = node }
         }
-        message = "节点延迟 · \(results.filter { $0.latency != nil }.count) / \(names.count) 成功"
+        message = summary
     }
 
     private func monitor(_ descriptor: SessionDescriptor) {
