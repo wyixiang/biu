@@ -4,10 +4,12 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.Context;
 import android.content.Intent;
 import android.net.VpnService;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import java.io.File;
 import java.io.IOException;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
@@ -18,6 +20,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -44,6 +48,35 @@ public final class TunnelService extends VpnService {
     static NodeLatencyCheck.Report probeProgress() {
         var service = activeService;
         return service == null ? null : service.checking;
+    }
+
+    static Profile.Update installSubscription(Context context, File staged, List<String> refreshed) throws Exception {
+        var result = new CompletableFuture<Profile.Update>();
+        synchronized (Profile.class) {
+            var service = activeService;
+            if (service == null) return installDisconnected(context, staged, refreshed);
+            try {
+                service.worker.execute(() -> {
+                    try { result.complete(service.refreshSubscription(staged, refreshed)); }
+                    catch (Exception | LinkageError error) { result.completeExceptionally(error); }
+                });
+            } catch (RejectedExecutionException stopped) {
+                // A new connection will pick up the validated file after the old service has closed.
+                var previous = status.nodes.isEmpty() ? Profile.rememberedNodes(context, Profile.latestFile(context)) : status.nodes;
+                return Profile.stage(context, staged, refreshed, previous);
+            }
+        }
+        try { return result.join(); }
+        catch (CompletionException failed) {
+            if (failed.getCause() instanceof Exception) throw (Exception) failed.getCause();
+            if (failed.getCause() instanceof LinkageError) throw (LinkageError) failed.getCause();
+            throw failed;
+        }
+    }
+
+    private static Profile.Update installDisconnected(Context context, File staged, List<String> refreshed) throws Exception {
+        var previous = Profile.rememberedNodes(context, Profile.latestFile(context));
+        return Profile.install(context, staged, refreshed, previous, null, "", "");
     }
 
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
@@ -104,7 +137,7 @@ public final class TunnelService extends VpnService {
 
     @Override public void onCreate() {
         super.onCreate();
-        activeService = this;
+        synchronized (Profile.class) { activeService = this; }
         routingMode = AndroidRules.mode(this);
         events.addAll(status.events);
         openApp = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
@@ -181,6 +214,7 @@ public final class TunnelService extends VpnService {
             if (tun == null) throw new IOException("VPN permission unavailable");
             core = new Core(this, profile, tun, network);
             nodes = Collections.unmodifiableList(new ArrayList<>(core.nodes()));
+            Profile.rememberNodes(this, profile, nodes);
             selected = nodes.contains(choice) ? choice : Core.AUTOMATIC;
             if (Core.AUTOMATIC.equals(selected)) {
                 if (!direct && (automaticMember.isEmpty() || !nodes.contains(automaticMember))) {
@@ -239,6 +273,44 @@ public final class TunnelService extends VpnService {
     private void updateMember() {
         actual = core == null || AndroidRules.DIRECT.equals(routingMode) ? "" :
             Core.AUTOMATIC.equals(selected) ? automaticMember : selected;
+    }
+
+    private Profile.Update refreshSubscription(File staged, List<String> refreshed) throws Exception {
+        Core session = core;
+        if (session == null) return installDisconnected(this, staged, refreshed);
+
+        String oldMember = Core.AUTOMATIC.equals(selected) ? automaticMember : selected;
+        String nextSelection = refreshed.contains(selected) ? selected : Core.AUTOMATIC;
+        var retainedDelays = new LinkedHashMap<>(delays);
+        retainedDelays.keySet().retainAll(refreshed);
+        boolean removed = !oldMember.isEmpty() && !refreshed.contains(oldMember);
+        String nextMember = oldMember;
+        if (removed) {
+            nextMember = "";
+            if (!AndroidRules.DIRECT.equals(routingMode)) {
+                nextMember = NodeLatencyCheck.preferred(retainedDelays, "");
+                if (nextMember.isEmpty()) nextMember = refreshed.get(1);
+            }
+        }
+        var result = Profile.install(this, staged, refreshed, nodes, session, oldMember, nextMember);
+        measurement++;
+        checking = null;
+        measuring = false;
+        nodes = refreshed;
+        delays.keySet().retainAll(refreshed);
+        downloads.keySet().retainAll(refreshed);
+        if (!nextSelection.equals(selected)) getSharedPreferences("selection", MODE_PRIVATE).edit().putString("node", nextSelection).apply();
+        selected = nextSelection;
+        if (Core.AUTOMATIC.equals(selected)) {
+            automaticMember = nextMember;
+            if (delays.getOrDefault(nextMember, -1) > 0) NodeLatencyCheck.remember(this, Profile.file(this), nextMember);
+        }
+        updateMember();
+        nextAutoCheck = SystemClock.elapsedRealtime() + (removed ? 0 : AUTO_INTERVAL);
+        message = result.summary() + (removed && !actual.isEmpty() ? " · 已切换节点" : "");
+        recordAction(message);
+        publish();
+        return result;
     }
 
     private void select(String node) {
@@ -491,6 +563,7 @@ public final class TunnelService extends VpnService {
             if (core != null) recordAction("VPN 服务已停止。");
             closeConnection();
             publish();
+            synchronized (Profile.class) { if (activeService == this) activeService = null; }
         });
         worker.shutdown();
         measurements.shutdownNow();

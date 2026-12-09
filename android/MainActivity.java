@@ -75,7 +75,7 @@ public final class MainActivity extends Activity {
     Button power, measure, sortNodes, manageMode, add, importFile, update, loadRules, sync, export, merge;
     EditText search;
     int page, savedCount;
-    List<String> shownNames = Collections.emptyList();
+    List<String> savedNodes = Collections.emptyList(), shownNames = Collections.emptyList();
     boolean busy, orderByDelay;
     NodeRegion nodeRegion = NodeRegion.ALL;
     long startingUntil;
@@ -146,7 +146,19 @@ public final class MainActivity extends Activity {
         open(saved == null ? 0 : Math.max(0, Math.min(3, saved.getInt("page"))));
         worker.execute(() -> {
             var loaded = ProfileQuota.load(this);
-            ui.post(() -> { if (!isDestroyed() && !busy) { quota = loaded; render(); } });
+            List<String> indexed = Collections.emptyList();
+            try { indexed = Profile.loadNodes(this); }
+            catch (Exception | LinkageError ignored) { }
+            var discovered = indexed;
+            ui.post(() -> {
+                if (isDestroyed()) return;
+                if (!busy) quota = loaded;
+                if (savedNodes.isEmpty() && !discovered.isEmpty()) {
+                    savedNodes = discovered;
+                    savedCount = discovered.size() - 1;
+                }
+                render();
+            });
         });
     }
 
@@ -542,7 +554,8 @@ public final class MainActivity extends Activity {
 
     void renderNodes(TunnelService.Status state, NodeLatencyCheck.Report progress) {
         if (nodeRows == null) return;
-        var names = !state.nodes.isEmpty() ? state.nodes : progress == null ? Collections.<String>emptyList() : progress.nodes;
+        var names = !state.nodes.isEmpty() ? state.nodes : !savedNodes.isEmpty() ? savedNodes
+            : progress == null ? Collections.<String>emptyList() : progress.nodes;
         if (shownProbe == progress && shownNodes != null && shownNodes.connected == state.connected &&
             shownNames.equals(names) &&
             shownNodes.latencies.equals(state.latencies) && shownNodes.downloads.equals(state.downloads) &&
@@ -728,7 +741,7 @@ public final class MainActivity extends Activity {
         render();
         worker.execute(() -> {
             String message;
-            int nodes = 0;
+            Profile.Update refreshed = null;
             String stage = "读取文件";
             ProfileQuota.Snapshot newQuota = null;
             try {
@@ -750,29 +763,28 @@ public final class MainActivity extends Activity {
                     header = result.usageHeader;
                 }
                 stage = "内核校验";
-                nodes = Profile.save(this, data);
+                refreshed = Profile.save(this, data);
                 stage = "保存订阅";
                 Profile.remember(this, resolved);
                 ProfileQuota.save(this, data, header);
                 newQuota = ProfileQuota.load(this);
-                message = "已导入 " + nodes + " 个节点" + (TunnelService.status.connected ? "，下次连接使用新订阅。" : "。");
+                message = refreshed.summary();
             } catch (Exception | LinkageError error) {
-                nodes = 0;
-                String detail = error.getMessage();
                 String cause = safeOperationDetail(error);
-                message = "导入失败 · " + stage + "（" + cause + "）。";
+                message = "订阅刷新失败 · " + stage + "（" + cause + "）。";
                 AppDiagnostics.record("配置", message);
             }
-            int count = nodes;
+            var applied = refreshed;
             String status = message;
             var snapshot = newQuota;
             ui.post(() -> {
                 if (isDestroyed()) return;
                 busy = false;
-                if (count > 0) {
-                    savedCount = count;
-                    quota = snapshot;
-                    getPreferences(MODE_PRIVATE).edit().putInt("nodeCount", count).apply();
+                if (applied != null) {
+                    savedNodes = applied.nodes;
+                    savedCount = applied.nodes.size() - 1;
+                    if (snapshot != null) quota = snapshot;
+                    getPreferences(MODE_PRIVATE).edit().putInt("nodeCount", savedCount).apply();
                 }
                 profileMessage = status;
                 render();
@@ -786,6 +798,8 @@ public final class MainActivity extends Activity {
             detail.matches("Mihomo 未就绪（[a-zA-Z0-9\u4e00-\u9fff ，-]{1,60}）。") ||
             detail.matches("无法启动 Mihomo，Android 错误码 [0-9]+") ||
             detail.equals("没有读取到节点。请导入 ClashMeta YAML。") ||
+            detail.equals("订阅没有可用节点。") ||
+            detail.equals("刷新后的节点与订阅不一致。") ||
             detail.equals("没有测到可用节点。") ||
             detail.equals("当前没有可用于测速的网络。") ||
             detail.equals("测速期间默认网络发生变化，请重新测速。") ||

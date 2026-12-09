@@ -23,6 +23,7 @@ import java.nio.file.Files;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -335,13 +336,18 @@ final class Core implements AutoCloseable {
 
     List<String> nodes() throws Exception {
         JSONArray values = api("GET", "proxies/Tunnel", null).getJSONArray("all");
-        List<String> result = new ArrayList<>();
+        var result = new LinkedHashSet<String>();
         result.add(AUTOMATIC);
         for (int i = 0; i < values.length(); i++) {
             String name = values.getString(i);
             if (!"COMPATIBLE".equals(name) && !AUTOMATIC.equals(name)) result.add(name);
         }
-        return result;
+        return new ArrayList<>(result);
+    }
+
+    List<String> reloadNodes() throws Exception {
+        api("PUT", "providers/proxies/" + PROVIDER, null);
+        return nodes();
     }
 
     void select(String node) throws Exception {

@@ -125,7 +125,7 @@ Windows 的 `status` 返回本机日志目录。`tunnel-YYYY-MM-DD.jsonl` 记录
 
 Android 自动选择按延迟选点。当前订阅有上一轮实测可用的节点时先用它，再直连复测；首次使用的订阅先测出可用节点再开始代理。当前节点比最快节点慢 50 ms 以内时继续使用。
 
-配置页支持直接导入和更新 HTTPS 订阅，也可导入本地 ClashMeta YAML。服务商提供额度时，会分别显示剩余流量、流量重置和套餐到期。分流策略可选 ikerRule、局域网直连规则、全局代理和直连。连接中可切换策略。选择直连策略时，应用流量仍交给 Android VPN 中的 Mihomo 处理，随后从本机直连目标。
+配置页支持直接导入和更新 HTTPS 订阅，也可导入本地 ClashMeta YAML。新版订阅通过校验后会刷新节点列表，同时显示新增和移除数量。VPN 连接期间可原地刷新，仍在订阅中的当前节点和测速结果会保留。服务商提供额度时，会分别显示剩余流量、流量重置和套餐到期。分流策略可选 ikerRule、局域网直连规则、全局代理和直连。连接中可切换策略。选择直连策略时，应用流量仍交给 Android VPN 中的 Mihomo 处理，随后从本机直连目标。
 
 ikerRule 与 Windows 共用 [公开配置](https://github.com/wyixiang/ikerRule/blob/main/rules/ikerRule.yaml)，可在配置页查看原文、导入本地规则或直接从 GitHub 收取。VPN 下次连接时读入新规则。工具页提供连接诊断、按应用分流、近期路由、外部资源、本机日志、Cloudflare 测速、STUN 检查、离线 GeoIP、Google API 检查、Switch 媒体导入和多机日志归并。设置可调整 MTU、IPv6、DoH、Hosts、局域网路由、通知与应用外观。
 

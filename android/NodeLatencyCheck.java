@@ -153,6 +153,20 @@ final class NodeLatencyCheck {
         return current != null && current.matches(profile) ? current.report : null;
     }
 
+    static synchronized void refreshProfile(File profile, List<String> nodes, Report prior) {
+        if (prior == null) { offline = null; return; }
+        var latencies = new LinkedHashMap<>(prior.latencies);
+        latencies.keySet().retainAll(nodes);
+        var downloads = new LinkedHashMap<>(prior.downloads);
+        downloads.keySet().retainAll(nodes);
+        downloads.values().removeIf(sample -> sample.state == DownloadState.QUEUED || sample.state == DownloadState.TESTING);
+        var snapshot = new Report(nodes, Collections.unmodifiableMap(latencies), Collections.emptySet(),
+            Collections.unmodifiableMap(downloads), false, "订阅节点已刷新");
+        var refreshed = new Offline(profile, null);
+        refreshed.report = snapshot;
+        offline = refreshed;
+    }
+
     static boolean runningOffline() {
         Offline current = offline;
         return current != null && current.report.measuring;

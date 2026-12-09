@@ -14,6 +14,11 @@ import java.nio.file.StandardCopyOption;
 import java.security.KeyStore;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.List;
+import org.json.JSONArray;
+import org.json.JSONException;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -31,7 +36,7 @@ final class Profile {
         return new File(context.getFilesDir(), "nodes-next.yaml");
     }
 
-    static synchronized File latestFile(Context context) {
+    static File latestFile(Context context) {
         File pending = pendingFile(context);
         return pending.exists() ? pending : file(context);
     }
@@ -93,20 +98,115 @@ final class Profile {
         throw new IOException("订阅跳转次数过多。");
     }
 
-    static int save(Context context, byte[] data) throws Exception {
-        File pending = File.createTempFile("profile-", ".yaml", context.getFilesDir());
+    static final class Update {
+        final List<String> nodes;
+        final int added, removed;
+        final boolean pending;
+
+        Update(List<String> nodes, List<String> previous, boolean pending) {
+            this.nodes = nodes;
+            this.pending = pending;
+            var currentNames = new HashSet<>(nodes);
+            var previousNames = new HashSet<>(previous);
+            currentNames.remove(Core.AUTOMATIC);
+            previousNames.remove(Core.AUTOMATIC);
+            added = (int) currentNames.stream().filter(name -> !previousNames.contains(name)).count();
+            removed = (int) previousNames.stream().filter(name -> !currentNames.contains(name)).count();
+        }
+
+        String summary() {
+            return "订阅已刷新 · " + (nodes.size() - 1) + " 个节点 · 新增 " + added + " · 移除 " + removed
+                + (pending ? " · 下次连接生效" : "");
+        }
+    }
+
+    static Update save(Context context, byte[] data) throws Exception {
+        File staged = File.createTempFile("profile-", ".yaml", context.getFilesDir());
         try {
-            Files.write(pending.toPath(), data);
-            int count;
-            try (Core validation = new Core(context, pending, null)) { count = validation.nodes().size() - 1; }
-            synchronized (Profile.class) {
-                var current = TunnelService.status;
-                if (current.connected || current.connecting || pendingFile(context).exists())
-                    move(pending, pendingFile(context));
-                else move(pending, file(context));
+            Files.write(staged.toPath(), data);
+            List<String> nodes;
+            try (Core validation = new Core(context, staged, null)) {
+                nodes = Collections.unmodifiableList(validation.nodes());
             }
-            return count;
-        } finally { pending.delete(); }
+            if (nodes.size() < 2) throw new IOException("订阅没有可用节点。");
+            return TunnelService.installSubscription(context, staged, nodes);
+        } finally { staged.delete(); }
+    }
+
+    static synchronized Update install(Context context, File staged, List<String> nodes, List<String> previous,
+                                       Core session, String oldMember, String nextMember) throws Exception {
+        var target = file(context);
+        var priorReport = NodeLatencyCheck.report(latestFile(context));
+        File backup = null;
+        boolean restoreFailed = false;
+        try {
+            if (session != null) {
+                backup = File.createTempFile("profile-rollback-", ".yaml", context.getFilesDir());
+                Files.copy(target.toPath(), backup.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+            move(staged, pendingFile(context));
+            activatePending(context);
+            try {
+                if (session != null) {
+                    if (!session.reloadNodes().equals(nodes)) throw new IOException("刷新后的节点与订阅不一致。");
+                    if (!nextMember.isEmpty() && !nextMember.equals(oldMember)) session.select(nextMember);
+                }
+            } catch (Exception | LinkageError error) {
+                try {
+                    move(backup, target);
+                    session.reloadNodes();
+                    if (!oldMember.isEmpty()) session.select(oldMember);
+                } catch (Exception | LinkageError rollback) {
+                    restoreFailed = true;
+                    error.addSuppressed(rollback);
+                }
+                throw error;
+            }
+            rememberNodes(context, target, nodes);
+            NodeLatencyCheck.refreshProfile(target, nodes, priorReport);
+            return new Update(nodes, previous, false);
+        } finally { if (backup != null && !restoreFailed) backup.delete(); }
+    }
+
+    static synchronized Update stage(Context context, File staged, List<String> nodes, List<String> previous) throws IOException {
+        var pending = pendingFile(context);
+        move(staged, pending);
+        rememberNodes(context, pending, nodes);
+        return new Update(nodes, previous, true);
+    }
+
+    private static String stamp(File file) { return file.getName() + "/" + file.lastModified() + "/" + file.length(); }
+
+    static List<String> rememberedNodes(Context context, File file) {
+        var prefs = context.getSharedPreferences("subscription-nodes", Context.MODE_PRIVATE);
+        if (!file.isFile() || !stamp(file).equals(prefs.getString("profile", ""))) return Collections.emptyList();
+        try {
+            var saved = new JSONArray(prefs.getString("nodes", "[]"));
+            var nodes = new ArrayList<String>(saved.length());
+            for (int i = 0; i < saved.length(); i++) nodes.add(saved.getString(i));
+            return Collections.unmodifiableList(nodes);
+        } catch (JSONException ignored) { return Collections.emptyList(); }
+    }
+
+    static void rememberNodes(Context context, File file, List<String> nodes) {
+        context.getSharedPreferences("subscription-nodes", Context.MODE_PRIVATE).edit()
+            .putString("profile", stamp(file)).putString("nodes", new JSONArray(nodes).toString()).apply();
+    }
+
+    static List<String> loadNodes(Context context) throws Exception {
+        var profile = latestFile(context);
+        var saved = rememberedNodes(context, profile);
+        if (!saved.isEmpty() || !profile.isFile()) return saved;
+        String before = stamp(profile);
+        try (Core validation = new Core(context, profile, null)) {
+            var nodes = Collections.unmodifiableList(validation.nodes());
+            synchronized (Profile.class) {
+                if (!profile.equals(latestFile(context)) || !before.equals(stamp(profile)))
+                    return rememberedNodes(context, latestFile(context));
+                rememberNodes(context, profile, nodes);
+            }
+            return nodes;
+        }
     }
 
     private static void move(File source, File target) throws IOException {
