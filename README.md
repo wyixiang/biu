@@ -151,6 +151,8 @@ Windows 工程已通过编译，Android APK 已编译并签名。
 
 Android 使用 JDK 17 或更新版本、Android SDK Platform 34、Build Tools 34.0.0、D8 8.4.22、Go 1.26.4 或更新版本、JNA 5.18.1 AAR 和 MetaCubeX 的两份 Geo 数据。构建脚本使用 `apple/Engine/go.mod` 锁定的 Mihomo 源码，Android 应用分流由系统 VPN 接口配置。构建默认生成 ARM64 APK。构建 x86_64 需要 Android NDK，传入 `-Abi x86_64 -AndroidNdk <目录>`。日常自用可用脚本生成的本地调试签名。后续更新需要保留同一个密钥。
 
+正式 APK 的跨机器签名、GitHub Actions 密钥配置和旧版迁移见 [Android 签名与发布说明](android/SIGNING.md)。
+
 ```powershell
 .\android\build.ps1 -JnaAar .\jna-5.18.1.aar -GeoIp .\GeoIP.dat -GeoSite .\GeoSite.dat
 ```
