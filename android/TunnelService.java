@@ -16,6 +16,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -35,6 +36,10 @@ public final class TunnelService extends VpnService {
     static final String MEASURE_ALL = "measure-all", ROUTING = "routing", CLEAR_EVENTS = "clear-events";
     private static final String CHANNEL = "tunnel";
     private static final long AUTO_INTERVAL = TimeUnit.MINUTES.toMillis(10);
+    private static final long PATH_INTERVAL = TimeUnit.MINUTES.toMillis(1);
+    private static final long PATH_RETRY = TimeUnit.SECONDS.toMillis(5);
+    private static final long PATH_RECOVERY_INTERVAL = TimeUnit.MINUTES.toMillis(3);
+    static final String PROXY_UNAVAILABLE = "VPN 已建立 · 代理出口不可用";
     private static final int MAX_EVENTS = 100;
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm:ss");
     static volatile Status status = new Status("已断开", false, false, Collections.emptyList(), "");
@@ -99,12 +104,16 @@ public final class TunnelService extends VpnService {
     private String lastNotification = "";
     private PendingIntent openApp, stopAction;
     private long nextAutoCheck;
+    private long nextPathCheck, nextPathRecovery;
+    private int failedPathChecks;
+    private volatile int pathVersion;
+    private boolean checkingPath, proxyUnavailable;
     private volatile int measurement;
     private volatile NodeLatencyCheck.Report checking;
 
     static final class Status {
         final String message, selection, activeNode, routingMode;
-        final boolean connecting, connected, measuring;
+        final boolean connecting, connected, measuring, proxyUnavailable;
         final long uploadBytesPerSecond, downloadBytesPerSecond;
         final List<String> nodes, events;
         final Map<String, Integer> latencies;
@@ -112,13 +121,13 @@ public final class TunnelService extends VpnService {
 
         Status(String message, boolean connecting, boolean connected, List<String> nodes, String selection) {
             this(message, connecting, connected, nodes, selection, "", AndroidRules.LOCAL, -1, -1,
-                Collections.emptyMap(), Collections.emptyMap(), false, Collections.emptyList());
+                Collections.emptyMap(), Collections.emptyMap(), false, false, Collections.emptyList());
         }
 
         Status(String message, boolean connecting, boolean connected, List<String> nodes, String selection,
                String activeNode, String routingMode, long uploadBytesPerSecond, long downloadBytesPerSecond,
                Map<String, Integer> latencies, Map<String, NodeLatencyCheck.Download> downloads,
-               boolean measuring, List<String> events) {
+               boolean measuring, boolean proxyUnavailable, List<String> events) {
             this.message = message;
             this.connecting = connecting;
             this.connected = connected;
@@ -131,6 +140,7 @@ public final class TunnelService extends VpnService {
             this.latencies = latencies;
             this.downloads = downloads;
             this.measuring = measuring;
+            this.proxyUnavailable = proxyUnavailable;
             this.events = events;
         }
     }
@@ -265,14 +275,125 @@ public final class TunnelService extends VpnService {
             finish("Mihomo 内核已退出。");
             return;
         }
+        checkPath();
         if (!measuring && Core.AUTOMATIC.equals(selected) && !AndroidRules.DIRECT.equals(routingMode) &&
             SystemClock.elapsedRealtime() >= nextAutoCheck) startMeasurements(nodes, false, false);
         publish();
     }
 
     private void updateMember() {
-        actual = core == null || AndroidRules.DIRECT.equals(routingMode) ? "" :
+        String member = core == null || AndroidRules.DIRECT.equals(routingMode) ? "" :
             Core.AUTOMATIC.equals(selected) ? automaticMember : selected;
+        if (!member.equals(actual)) {
+            actual = member;
+            resetPathCheck();
+        }
+        if (AndroidRules.DIRECT.equals(routingMode)) proxyUnavailable = false;
+    }
+
+    private void resetPathCheck() {
+        pathVersion++;
+        failedPathChecks = 0;
+        nextPathCheck = 0;
+        nextPathRecovery = 0;
+    }
+
+    private boolean activePath(Core session, int version) {
+        return core == session && pathVersion == version && !stopping;
+    }
+
+    private void checkPath() {
+        long now = SystemClock.elapsedRealtime();
+        if (connecting || measuring || checkingPath || actual.isEmpty() || now < nextPathCheck) return;
+        Core session = core;
+        int version = pathVersion;
+        String node = actual;
+        queuePathCheck(() -> {
+            boolean available = activePath(session, version) && session.pathAvailable(node);
+            run(() -> finishPathCheck(session, version, available));
+        });
+    }
+
+    private void queuePathCheck(Runnable task) {
+        checkingPath = true;
+        try { measurements.execute(task); }
+        catch (RejectedExecutionException stopped) { checkingPath = false; }
+    }
+
+    private void finishPathCheck(Core session, int version, boolean available) {
+        checkingPath = false;
+        if (!activePath(session, version)) return;
+        long now = SystemClock.elapsedRealtime();
+        nextPathCheck = now + PATH_INTERVAL;
+        if (available) {
+            failedPathChecks = 0;
+            if (proxyUnavailable) {
+                proxyUnavailable = false;
+                recordAction("代理出口已恢复。");
+                publish();
+            }
+            return;
+        }
+        if (failedPathChecks < 2) failedPathChecks++;
+        if (failedPathChecks < 2) {
+            nextPathCheck = now + PATH_RETRY;
+            return;
+        }
+        if (!proxyUnavailable) {
+            proxyUnavailable = true;
+            recordAction(PROXY_UNAVAILABLE + "（两个 HTTPS 探测地址均未通过）。");
+            publish();
+        }
+        if (!measuring && Core.AUTOMATIC.equals(selected) && now >= nextPathRecovery) {
+            nextPathRecovery = now + PATH_RECOVERY_INTERVAL;
+            checkAlternatives(session, version);
+        }
+    }
+
+    private void checkAlternatives(Core session, int version) {
+        var alternatives = new ArrayList<>(nodes);
+        alternatives.remove(Core.AUTOMATIC);
+        alternatives.remove(actual);
+        alternatives.sort(Comparator.comparingInt(node -> {
+            int delay = delays.getOrDefault(node, -1);
+            return delay > 0 ? delay : Integer.MAX_VALUE;
+        }));
+        var shortlist = alternatives.subList(0, Math.min(alternatives.size(), 3));
+        if (shortlist.isEmpty()) return;
+        queuePathCheck(() -> {
+            String replacement = "";
+            for (String node : shortlist) {
+                if (!activePath(session, version)) break;
+                if (session.pathAvailable(node)) {
+                    replacement = node;
+                    break;
+                }
+            }
+            String verified = replacement;
+            run(() -> finishPathRecovery(session, version, verified));
+        });
+    }
+
+    private void finishPathRecovery(Core session, int version, String node) {
+        checkingPath = false;
+        if (!activePath(session, version) || !Core.AUTOMATIC.equals(selected)) return;
+        if (node.isEmpty()) {
+            recordAction("代理出口复测失败，已保留当前节点和分流策略。");
+            return;
+        }
+        try {
+            session.select(node);
+            automaticMember = node;
+            updateMember();
+            proxyUnavailable = false;
+            nextPathCheck = SystemClock.elapsedRealtime() + PATH_INTERVAL;
+            nextAutoCheck = SystemClock.elapsedRealtime() + AUTO_INTERVAL;
+            NodeLatencyCheck.remember(this, Profile.file(this), node);
+            recordAction("已切换到验证通过的节点，代理出口已恢复。");
+            publish();
+        } catch (Exception error) {
+            recordAction("代理节点已通过验证，但切换失败。");
+        }
     }
 
     private Profile.Update refreshSubscription(File staged, List<String> refreshed) throws Exception {
@@ -306,6 +427,7 @@ public final class TunnelService extends VpnService {
             if (delays.getOrDefault(nextMember, -1) > 0) NodeLatencyCheck.remember(this, Profile.file(this), nextMember);
         }
         updateMember();
+        resetPathCheck();
         nextAutoCheck = SystemClock.elapsedRealtime() + (removed ? 0 : AUTO_INTERVAL);
         message = result.summary() + (removed && !actual.isEmpty() ? " · 已切换节点" : "");
         recordAction(message);
@@ -322,6 +444,7 @@ public final class TunnelService extends VpnService {
             getSharedPreferences("selection", MODE_PRIVATE).edit().putString("node", node).apply();
             selected = node;
             updateMember();
+            resetPathCheck();
             message = "已切换节点";
             if (Core.AUTOMATIC.equals(selected) && !AndroidRules.DIRECT.equals(routingMode)) {
                 startMeasurements(nodes, false, false);
@@ -413,7 +536,10 @@ public final class TunnelService extends VpnService {
         if (!single) {
             boolean automatic = Core.AUTOMATIC.equals(selected);
             String node = NodeLatencyCheck.preferred(report.latencies, automatic ? automaticMember : "");
-            if (!node.isEmpty()) {
+            if (automatic && proxyUnavailable) {
+                // Offline speed tests do not authorize a switch on a degraded live path.
+                nextPathCheck = 0;
+            } else if (!node.isEmpty()) {
                 NodeLatencyCheck.remember(this, Profile.file(this), node);
                 if (automatic && !AndroidRules.DIRECT.equals(routingMode) && !node.equals(automaticMember)) {
                     try {
@@ -483,10 +609,11 @@ public final class TunnelService extends VpnService {
         List<String> snapshot;
         synchronized (events) { snapshot = Collections.unmodifiableList(new ArrayList<>(events)); }
         boolean connected = core != null && !connecting;
-        boolean tileChanged = status.connected != connected || status.connecting != connecting;
+        boolean tileChanged = status.connected != connected || status.connecting != connecting ||
+            status.proxyUnavailable != proxyUnavailable;
         status = new Status(message, connecting, connected, nodes, selected, actual, routingMode,
             upload, download, Collections.unmodifiableMap(new LinkedHashMap<>(delays)),
-            Collections.unmodifiableMap(new LinkedHashMap<>(downloads)), measuring, snapshot);
+            Collections.unmodifiableMap(new LinkedHashMap<>(downloads)), measuring, proxyUnavailable, snapshot);
         if (tileChanged) TunnelTile.refresh(this);
         if (starting && !stopping && (connecting || core != null)) updateNotification();
     }
@@ -504,7 +631,8 @@ public final class TunnelService extends VpnService {
     private void updateNotification() {
         var options = VpnSettings.notifications(this);
         String text = connecting ? "正在连接" : "已连接 · Android VPN";
-        if (!connecting && options.speed)
+        if (proxyUnavailable) text = PROXY_UNAVAILABLE;
+        else if (!connecting && options.speed)
             text = "↓ " + rate(download) + "   ↑ " + rate(upload);
         long started = !connecting && options.timer ? connectedAt : 0;
         String key = text + "/" + started;
@@ -538,6 +666,8 @@ public final class TunnelService extends VpnService {
         connectedAt = 0;
         nodes = Collections.emptyList();
         selected = actual = automaticMember = "";
+        proxyUnavailable = false;
+        resetPathCheck();
         upload = download = -1;
         delays.clear();
         downloads.clear();

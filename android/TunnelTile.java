@@ -84,7 +84,8 @@ public final class TunnelTile extends TileService {
         tile.setLabel(MainActivity.NAME);
         tile.setState(current.connected || current.connecting ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
         if (Build.VERSION.SDK_INT >= 29) tile.setSubtitle(
-            current.connecting ? "正在连接" : current.connected ? "已连接" : "已断开");
+            current.proxyUnavailable ? "代理出口不可用" :
+                current.connecting ? "正在连接" : current.connected ? "已连接" : "已断开");
         tile.updateTile();
     }
 }

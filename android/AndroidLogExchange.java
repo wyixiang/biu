@@ -69,6 +69,7 @@ final class AndroidLogExchange {
         var good = SUCCESS.matcher(line);
         String target, rule, route, value;
         boolean failed;
+        String errorCategory = "";
         if (good.find()) {
             target = hostFromEndpoint(good.group(1));
             rule = good.group(2);
@@ -83,21 +84,50 @@ final class AndroidLogExchange {
             value = bad.group(3);
             target = hostFromEndpoint(bad.group(4));
             failed = true;
+            errorCategory = failureCategory(line.substring(bad.end()));
         }
         if (privateMatch(rule, value)) return null;
         var event = Observation.of(target, rule, "Tunnel".equals(route) ? "PROXY" : route, failed ? "failed" : "connected");
         if (event == null) return null;
-        if ("ikerRule".equals(policy)) append(context, event);
-        return event.target + " · " + event.rule + " · " + event.route + (failed ? " · 失败" : "");
+        if ("ikerRule".equals(policy)) append(context, event, errorCategory);
+        return event.target + " · " + event.rule + " · " + event.route + (failed ? " · " + failureLabel(errorCategory) : "");
+    }
+
+    static String failureCategory(String detail) {
+        String error = detail.toLowerCase(Locale.ROOT);
+        if (error.contains("dns") || error.contains("resolve") || error.contains("lookup") ||
+            error.contains("no such host")) return "dns";
+        if (error.contains("tls") || error.contains("ssl") || error.contains("x509") ||
+            error.contains("certificate")) return "tls";
+        if (error.contains("timeout") || error.contains("timed out") ||
+            error.contains("deadline exceeded")) return "timeout";
+        if (error.contains("unreachable") || error.contains("no route")) return "unreachable";
+        if (error.contains("refused")) return "connection_refused";
+        if (error.contains("reset")) return "connection_reset";
+        if (error.contains("eof") || error.contains("broken pipe")) return "connection_closed";
+        return "unknown";
+    }
+
+    private static String failureLabel(String category) {
+        switch (category) {
+            case "dns": return "DNS 解析失败";
+            case "tls": return "TLS 失败";
+            case "timeout": return "连接超时";
+            case "unreachable": return "网络不可达";
+            case "connection_refused": return "连接被拒绝";
+            case "connection_reset":
+            case "connection_closed": return "连接被关闭";
+            default: return "连接失败";
+        }
     }
 
     static void capture(Context context, String target, String rule, String route, String outcome, String policy) {
         if (!"ikerRule".equals(policy)) return;
         var event = Observation.of(target, rule, route, outcome);
-        if (event != null) append(context, event);
+        if (event != null) append(context, event, "");
     }
 
-    private static synchronized void append(Context context, Observation event) {
+    private static synchronized void append(Context context, Observation event, String errorCategory) {
         var directory = directory(context);
         var today = today();
         var file = log(directory, today);
@@ -112,7 +142,9 @@ final class AndroidLogExchange {
         if (bucket != currentBucket) { seen.clear(); bucket = currentBucket; }
         if (currentBytes >= MAX_LOG_BYTES || seen.size() >= 4096 || !seen.add(event)) return;
         try {
-            byte[] line = (event.json() + "\n").getBytes(StandardCharsets.UTF_8);
+            var json = event.json();
+            if (!errorCategory.isEmpty()) json.put("errorCategory", errorCategory);
+            byte[] line = (json + "\n").getBytes(StandardCharsets.UTF_8);
             try (var output = new FileOutputStream(file, true)) { output.write(line); }
             currentBytes += line.length;
         } catch (IOException | JSONException | SecurityException ignored) { seen.remove(event); }

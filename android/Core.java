@@ -35,6 +35,7 @@ import org.json.JSONObject;
 
 final class Core implements AutoCloseable {
     static final String PROBE = "https://www.gstatic.com/generate_204";
+    private static final String PATH_FALLBACK = "https://cp.cloudflare.com/generate_204";
     static final int TUN_FD = 198;
     static final String AUTOMATIC = "Automatic";
     private static final String PROVIDER = "profile";
@@ -366,13 +367,27 @@ final class Core implements AutoCloseable {
     }
 
     int delay(String node) throws Exception {
+        return probeDelay(node, PROBE, 3500);
+    }
+
+    boolean pathAvailable(String node) {
+        // Use an explicit provider member in the live core so a DIRECT rule cannot pass the probe.
+        return pathProbe(node, PROBE) || pathProbe(node, PATH_FALLBACK);
+    }
+
+    private boolean pathProbe(String node, String url) {
+        try { return probeDelay(node, url, 4500) > 0; }
+        catch (Exception error) { return false; }
+    }
+
+    private int probeDelay(String node, String url, int timeout) throws Exception {
         var address = "providers/proxies/" + PROVIDER + "/" + URLEncoder.encode(node, "UTF-8").replace("+", "%20");
-        var sample = api("GET", address + "/healthcheck?timeout=3500&expected=204&url=" +
-            URLEncoder.encode(PROBE, "UTF-8"), null);
+        var sample = api("GET", address + "/healthcheck?timeout=" + timeout + "&expected=204&url=" +
+            URLEncoder.encode(url, "UTF-8"), null);
         int latency = sample.optInt("delay", -1);
         if (latency <= 0) return -1;
         var history = api("GET", address, null).optJSONObject("extra");
-        var target = history == null ? null : history.optJSONObject(PROBE);
+        var target = history == null ? null : history.optJSONObject(url);
         return target != null && target.optBoolean("alive", false) ? latency : -1;
     }
 

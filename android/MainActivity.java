@@ -458,14 +458,16 @@ public final class MainActivity extends Activity {
         String label = modeLabel(mode);
         boolean direct = "direct".equals(mode);
         String selected = state.activeNode.isEmpty() ? state.selection : state.activeNode;
-        connection.setText(state.connected ? "VPN 已连接" : starting ? "VPN 正在连接" : "VPN 未连接");
+        connection.setText(state.proxyUnavailable ? TunnelService.PROXY_UNAVAILABLE :
+            state.connected ? "VPN 已连接" : starting ? "VPN 正在连接" : "VPN 未连接");
         active.setText(state.connected ? direct ? "直连" : selected.isEmpty() ? "正在选择节点" : nodeLabel(selected)
             : starting ? "正在建立隧道" : exists ? "准备连接" : "添加订阅以开始");
         int delay = state.latencies.getOrDefault(selected, -1);
         connectionNote.setText(!state.connected ? starting && progress != null ? progress.message :
             starting ? "正在启动 Android VPN…" : state.message :
             label + (!direct && delay > 0 ? "  ·  " + delay + " ms" : "") +
-                (progress != null && progress.measuring ? "  ·  正在直连测速" : ""));
+                (state.proxyUnavailable ? "  ·  请检查节点或上游网络" :
+                    progress != null && progress.measuring ? "  ·  正在直连测速" : ""));
         power.setText(state.connected || starting ? "断开连接" : exists ? "连接 VPN" : "添加订阅");
         power.setEnabled(!busy || state.connected || starting);
         download.setText(rate(state.downloadBytesPerSecond));
