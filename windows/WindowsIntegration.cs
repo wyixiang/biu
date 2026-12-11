@@ -137,6 +137,8 @@ internal sealed class SystemProxy : IDisposable
     const string Key = @"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
     static string Recovery => Path.Combine(CoreSession.Home, "proxy-recovery.json");
     readonly ProxyState state;
+    string lastCheck = "active";
+    long nextCheck;
 
     SystemProxy(ProxyState state) => this.state = state;
 
@@ -148,10 +150,7 @@ internal sealed class SystemProxy : IDisposable
         File.WriteAllText(Recovery, JsonSerializer.Serialize(state));
         try
         {
-            key.SetValue("ProxyServer", state.Applied, RegistryValueKind.String);
-            key.SetValue("ProxyOverride", "<local>", RegistryValueKind.String);
-            key.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
-            Notify();
+            Apply(key);
         }
         catch
         {
@@ -170,6 +169,74 @@ internal sealed class SystemProxy : IDisposable
 
     static ProxyState? ReadRecovery() => File.Exists(Recovery)
         ? JsonSerializer.Deserialize<ProxyState>(File.ReadAllText(Recovery)) : null;
+
+    // Called on the controller dispatcher only while this instance owns a live proxy session.
+    public string? CheckBinding(bool explicitConnect)
+    {
+        long now = Environment.TickCount64;
+        if (!explicitConnect && now < nextCheck) return null;
+        nextCheck = now + 5000;
+        string trigger = explicitConnect ? "connect" : "watchdog";
+        try
+        {
+            using var key = Open();
+            string binding = Binding(key);
+            // Allow other clients to finish their multi-value registry updates.
+            if (binding == "missing" && (explicitConnect || lastCheck == "missing"))
+            {
+                binding = Binding(key);
+                if (binding == "missing")
+                {
+                    Apply(key);
+                    binding = Binding(key);
+                    if (binding == "active")
+                    {
+                        Record("restored", trigger);
+                        lastCheck = "active";
+                        nextCheck = now + 30000;
+                        return null;
+                    }
+                }
+            }
+            Record(binding, trigger);
+            return binding switch
+            {
+                "active" => null,
+                "other_proxy" => "当前 Windows 系统代理已指向其他代理。",
+                "pac" => "当前 Windows 已配置自动代理脚本。",
+                _ => "Windows 系统代理尚未恢复。"
+            };
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or
+            System.Security.SecurityException or TunnelException)
+        {
+            Record("check_failed", trigger, ex.GetType().Name);
+            return "无法检查或恢复 Windows 系统代理。";
+        }
+    }
+
+    string Binding(RegistryKey key)
+    {
+        if (!string.IsNullOrWhiteSpace(key.GetValue("AutoConfigURL") as string)) return "pac";
+        string? server = key.GetValue("ProxyServer") as string;
+        if (!Equals(key.GetValue("ProxyEnable"), 1) || string.IsNullOrWhiteSpace(server)) return "missing";
+        return server == state.Applied ? "active" : "other_proxy";
+    }
+
+    void Apply(RegistryKey key)
+    {
+        key.SetValue("ProxyServer", state.Applied, RegistryValueKind.String);
+        key.SetValue("ProxyOverride", "<local>", RegistryValueKind.String);
+        key.SetValue("ProxyEnable", 1, RegistryValueKind.DWord);
+        Notify();
+    }
+
+    void Record(string outcome, string trigger, string? errorType = null)
+    {
+        if (lastCheck == outcome) return;
+        lastCheck = outcome;
+        TunnelDiagnostics.Local.Write("system_proxy_check", new { outcome, trigger, expected = state.Applied, errorType });
+    }
 
     public static void Recover(int? port = null)
     {

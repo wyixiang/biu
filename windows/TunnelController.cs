@@ -345,8 +345,9 @@ internal sealed class TunnelController : IDisposable
     {
         if (session?.Active == true)
         {
-            if (mode == requestedMode) return Result(true, ConnectedMessage());
-            throw new TunnelException("请先断开连接再切换模式。");
+            if (mode != requestedMode) throw new TunnelException("请先断开连接再切换模式。");
+            if (systemProxy?.CheckBinding(explicitConnect: true) is { } problem) return Result(false, problem);
+            return Result(true, ConnectedMessage());
         }
 
         bool tun = requestedMode == "tun";
@@ -638,6 +639,7 @@ internal sealed class TunnelController : IDisposable
             Changed?.Invoke();
         }
         var now = DateTimeOffset.Now;
+        if (manageProxy && session?.Active == true) systemProxy?.CheckBinding(explicitConnect: false);
         bool refreshDue = nextSubscriptionRefresh is { } refresh && now >= refresh;
         if (!refreshDue && Subscription.Length != 0 && now >= nextQuotaCheck) _ = RefreshQuota();
         if (routingMode != "direct" && session is { Active: true } current && activeNode is { } currentNode)
