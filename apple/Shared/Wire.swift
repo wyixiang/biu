@@ -49,10 +49,15 @@ struct SessionDescriptor: Codable, Equatable, Sendable {
     let id: UUID
     let controller: UInt16
     let proxy: UInt16?
+    let downloadPorts: [UInt16]?
     let secret: String
     let routing: RoutingMode
     let selection: String
     let preferred: String?
+
+    func downloadGroup(_ slot: Int) -> String {
+        "biu-download-\(id.uuidString)-\(slot)"
+    }
 
     func directory(in root: URL) -> URL {
         root.appendingPathComponent(id.uuidString, isDirectory: true)

@@ -4,10 +4,12 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.Context;
 import android.content.Intent;
 import android.net.VpnService;
 import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import java.io.File;
 import java.io.IOException;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
@@ -18,6 +20,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -46,12 +50,42 @@ public final class TunnelService extends VpnService {
         return service == null ? null : service.checking;
     }
 
+    static Profile.Update installSubscription(Context context, File staged, List<String> refreshed) throws Exception {
+        var result = new CompletableFuture<Profile.Update>();
+        synchronized (Profile.class) {
+            var service = activeService;
+            if (service == null) return installDisconnected(context, staged, refreshed);
+            try {
+                service.worker.execute(() -> {
+                    try { result.complete(service.refreshSubscription(staged, refreshed)); }
+                    catch (Exception | LinkageError error) { result.completeExceptionally(error); }
+                });
+            } catch (RejectedExecutionException stopped) {
+                // A new connection will pick up the validated file after the old service has closed.
+                var previous = status.nodes.isEmpty() ? Profile.rememberedNodes(context, Profile.latestFile(context)) : status.nodes;
+                return Profile.stage(context, staged, refreshed, previous);
+            }
+        }
+        try { return result.join(); }
+        catch (CompletionException failed) {
+            if (failed.getCause() instanceof Exception) throw (Exception) failed.getCause();
+            if (failed.getCause() instanceof LinkageError) throw (LinkageError) failed.getCause();
+            throw failed;
+        }
+    }
+
+    private static Profile.Update installDisconnected(Context context, File staged, List<String> refreshed) throws Exception {
+        var previous = Profile.rememberedNodes(context, Profile.latestFile(context));
+        return Profile.install(context, staged, refreshed, previous, null, "", "");
+    }
+
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private final ExecutorService tests = Executors.newFixedThreadPool(NodeLatencyCheck.PARALLEL);
     private final ExecutorService measurements = Executors.newSingleThreadExecutor();
     private final ExecutorService telemetry = Executors.newFixedThreadPool(2);
     private final ArrayDeque<String> events = new ArrayDeque<>();
     private final Map<String, Integer> delays = new LinkedHashMap<>();
+    private final Map<String, NodeLatencyCheck.Download> downloads = new LinkedHashMap<>();
     private volatile boolean stopping;
     private boolean starting;
     private volatile Core core;
@@ -74,15 +108,17 @@ public final class TunnelService extends VpnService {
         final long uploadBytesPerSecond, downloadBytesPerSecond;
         final List<String> nodes, events;
         final Map<String, Integer> latencies;
+        final Map<String, NodeLatencyCheck.Download> downloads;
 
         Status(String message, boolean connecting, boolean connected, List<String> nodes, String selection) {
             this(message, connecting, connected, nodes, selection, "", AndroidRules.LOCAL, -1, -1,
-                Collections.emptyMap(), false, Collections.emptyList());
+                Collections.emptyMap(), Collections.emptyMap(), false, Collections.emptyList());
         }
 
         Status(String message, boolean connecting, boolean connected, List<String> nodes, String selection,
                String activeNode, String routingMode, long uploadBytesPerSecond, long downloadBytesPerSecond,
-               Map<String, Integer> latencies, boolean measuring, List<String> events) {
+               Map<String, Integer> latencies, Map<String, NodeLatencyCheck.Download> downloads,
+               boolean measuring, List<String> events) {
             this.message = message;
             this.connecting = connecting;
             this.connected = connected;
@@ -93,6 +129,7 @@ public final class TunnelService extends VpnService {
             this.uploadBytesPerSecond = uploadBytesPerSecond;
             this.downloadBytesPerSecond = downloadBytesPerSecond;
             this.latencies = latencies;
+            this.downloads = downloads;
             this.measuring = measuring;
             this.events = events;
         }
@@ -100,7 +137,7 @@ public final class TunnelService extends VpnService {
 
     @Override public void onCreate() {
         super.onCreate();
-        activeService = this;
+        synchronized (Profile.class) { activeService = this; }
         routingMode = AndroidRules.mode(this);
         events.addAll(status.events);
         openApp = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
@@ -130,7 +167,7 @@ public final class TunnelService extends VpnService {
         } else if (DELAY.equals(action)) {
             run(this::measureCurrent);
         } else if (MEASURE_ALL.equals(action)) {
-            run(() -> startMeasurements(new ArrayList<>(nodes), false));
+            run(() -> startMeasurements(nodes, false, true));
         } else if (CLEAR_EVENTS.equals(action)) {
             run(() -> {
                 synchronized (events) { events.clear(); }
@@ -177,6 +214,7 @@ public final class TunnelService extends VpnService {
             if (tun == null) throw new IOException("VPN permission unavailable");
             core = new Core(this, profile, tun, network);
             nodes = Collections.unmodifiableList(new ArrayList<>(core.nodes()));
+            Profile.rememberNodes(this, profile, nodes);
             selected = nodes.contains(choice) ? choice : Core.AUTOMATIC;
             if (Core.AUTOMATIC.equals(selected)) {
                 if (!direct && (automaticMember.isEmpty() || !nodes.contains(automaticMember))) {
@@ -228,13 +266,51 @@ public final class TunnelService extends VpnService {
             return;
         }
         if (!measuring && Core.AUTOMATIC.equals(selected) && !AndroidRules.DIRECT.equals(routingMode) &&
-            SystemClock.elapsedRealtime() >= nextAutoCheck) startMeasurements(nodes, false);
+            SystemClock.elapsedRealtime() >= nextAutoCheck) startMeasurements(nodes, false, false);
         publish();
     }
 
     private void updateMember() {
         actual = core == null || AndroidRules.DIRECT.equals(routingMode) ? "" :
             Core.AUTOMATIC.equals(selected) ? automaticMember : selected;
+    }
+
+    private Profile.Update refreshSubscription(File staged, List<String> refreshed) throws Exception {
+        Core session = core;
+        if (session == null) return installDisconnected(this, staged, refreshed);
+
+        String oldMember = Core.AUTOMATIC.equals(selected) ? automaticMember : selected;
+        String nextSelection = refreshed.contains(selected) ? selected : Core.AUTOMATIC;
+        var retainedDelays = new LinkedHashMap<>(delays);
+        retainedDelays.keySet().retainAll(refreshed);
+        boolean removed = !oldMember.isEmpty() && !refreshed.contains(oldMember);
+        String nextMember = oldMember;
+        if (removed) {
+            nextMember = "";
+            if (!AndroidRules.DIRECT.equals(routingMode)) {
+                nextMember = NodeLatencyCheck.preferred(retainedDelays, "");
+                if (nextMember.isEmpty()) nextMember = refreshed.get(1);
+            }
+        }
+        var result = Profile.install(this, staged, refreshed, nodes, session, oldMember, nextMember);
+        measurement++;
+        checking = null;
+        measuring = false;
+        nodes = refreshed;
+        delays.keySet().retainAll(refreshed);
+        downloads.keySet().retainAll(refreshed);
+        if (!nextSelection.equals(selected)) getSharedPreferences("selection", MODE_PRIVATE).edit().putString("node", nextSelection).apply();
+        selected = nextSelection;
+        if (Core.AUTOMATIC.equals(selected)) {
+            automaticMember = nextMember;
+            if (delays.getOrDefault(nextMember, -1) > 0) NodeLatencyCheck.remember(this, Profile.file(this), nextMember);
+        }
+        updateMember();
+        nextAutoCheck = SystemClock.elapsedRealtime() + (removed ? 0 : AUTO_INTERVAL);
+        message = result.summary() + (removed && !actual.isEmpty() ? " · 已切换节点" : "");
+        recordAction(message);
+        publish();
+        return result;
     }
 
     private void select(String node) {
@@ -248,7 +324,7 @@ public final class TunnelService extends VpnService {
             updateMember();
             message = "已切换节点";
             if (Core.AUTOMATIC.equals(selected) && !AndroidRules.DIRECT.equals(routingMode)) {
-                startMeasurements(nodes, false);
+                startMeasurements(nodes, false, false);
                 return;
             }
         } catch (Exception e) { message = "切换节点失败"; }
@@ -298,26 +374,26 @@ public final class TunnelService extends VpnService {
             publish();
             return;
         }
-        startMeasurements(Collections.singletonList(actual), true);
+        startMeasurements(Collections.singletonList(actual), true, false);
     }
 
-    private void startMeasurements(List<String> candidates, boolean single) {
+    private void startMeasurements(List<String> candidates, boolean single, boolean downloadSpeeds) {
         Core session = core;
         if (session == null || stopping || measuring) return;
         var names = new ArrayList<String>();
         for (String node : candidates) if (!Core.AUTOMATIC.equals(node)) names.add(node);
         if (names.isEmpty()) return;
+        String activeAtStart = downloadSpeeds ? actual : null;
         int version = ++measurement;
         measuring = true;
         checking = new NodeLatencyCheck.Report(names, Collections.emptyMap(), Collections.emptySet(), true, "正在直连测试节点…");
-        for (String name : names) delays.remove(name);
         message = single ? "正在测试当前节点…" : "正在测试节点延迟…";
         recordAction(message);
         publish();
         measurements.execute(() -> {
             try {
                 var report = NodeLatencyCheck.measure(this, Profile.file(this), names, tests, () -> active(session, version),
-                    current -> { if (active(session, version)) checking = current; });
+                    current -> { if (active(session, version)) checking = current; }, activeAtStart);
                 run(() -> completeMeasurements(session, version, report, single));
             } catch (Exception | LinkageError error) {
                 if (error instanceof InterruptedException) Thread.currentThread().interrupt();
@@ -333,6 +409,7 @@ public final class TunnelService extends VpnService {
     private void completeMeasurements(Core session, int version, NodeLatencyCheck.Report report, boolean single) {
         if (!active(session, version)) return;
         delays.putAll(report.latencies);
+        downloads.putAll(report.downloads);
         if (!single) {
             boolean automatic = Core.AUTOMATIC.equals(selected);
             String node = NodeLatencyCheck.preferred(report.latencies, automatic ? automaticMember : "");
@@ -408,7 +485,8 @@ public final class TunnelService extends VpnService {
         boolean connected = core != null && !connecting;
         boolean tileChanged = status.connected != connected || status.connecting != connecting;
         status = new Status(message, connecting, connected, nodes, selected, actual, routingMode,
-            upload, download, Collections.unmodifiableMap(new LinkedHashMap<>(delays)), measuring, snapshot);
+            upload, download, Collections.unmodifiableMap(new LinkedHashMap<>(delays)),
+            Collections.unmodifiableMap(new LinkedHashMap<>(downloads)), measuring, snapshot);
         if (tileChanged) TunnelTile.refresh(this);
         if (starting && !stopping && (connecting || core != null)) updateNotification();
     }
@@ -462,6 +540,7 @@ public final class TunnelService extends VpnService {
         selected = actual = automaticMember = "";
         upload = download = -1;
         delays.clear();
+        downloads.clear();
     }
 
     private void finish(String reason) {
@@ -484,6 +563,7 @@ public final class TunnelService extends VpnService {
             if (core != null) recordAction("VPN 服务已停止。");
             closeConnection();
             publish();
+            synchronized (Profile.class) { if (activeService == this) activeService = null; }
         });
         worker.shutdown();
         measurements.shutdownNow();

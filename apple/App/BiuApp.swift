@@ -24,6 +24,22 @@ struct BiuApp: App {
     #endif
 
     var body: some Scene {
+        #if os(macOS)
+        mainWindow.defaultSize(width: 760, height: 620)
+        MenuBarExtra("biu", systemImage: "network") {
+            Text(model.activeNode ?? (model.state == .connected ? model.mode.label : "未连接"))
+            Button("打开 biu") { openWindow(id: "main"); NSApplication.shared.activate(ignoringOtherApps: true) }
+            Button(model.state == .connected ? "断开连接" : "连接") { Task { await model.toggle() } }
+                .disabled(model.profile == nil || model.state == .connecting || model.state == .disconnecting)
+            Divider()
+            Button("退出 biu") { NSApplication.shared.terminate(nil) }
+        }
+        #else
+        mainWindow
+        #endif
+    }
+
+    private var mainWindow: some Scene {
         WindowGroup("biu", id: "main") {
             BiuRoot(model: model)
                 .task {
@@ -33,17 +49,6 @@ struct BiuApp: App {
                     await model.load()
                 }
         }
-        #if os(macOS)
-        .defaultSize(width: 760, height: 620)
-        MenuBarExtra("biu", systemImage: "network") {
-            Text(model.activeNode ?? (model.state == .connected ? model.mode.label : "未连接"))
-            Button("打开 biu") { openWindow(id: "main"); NSApplication.shared.activate(ignoringOtherApps: true) }
-            Button(model.state == .connected ? "断开连接" : "连接") { Task { await model.toggle() } }
-                .disabled(model.profile == nil || model.state == .connecting || model.state == .disconnecting)
-            Divider()
-            Button("退出 biu") { NSApplication.shared.terminate(nil) }
-        }
-        #endif
     }
 }
 
@@ -223,7 +228,7 @@ struct NodePanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Button(model.testing ? "正在测…" : "测节点延迟") { Task { await model.measure() } }
+                Button(model.testing ? "正在测速…" : "测试节点") { Task { await model.measure() } }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.profile == nil || model.testing || model.working || model.state == .connecting || model.state == .disconnecting)
                 Button(latencyOrder ? "恢复默认排序" : "按延迟排序") { latencyOrder.toggle() }
@@ -251,7 +256,12 @@ struct NodePanel: View {
                 } else if model.selection == name {
                     Text("已选择").font(.caption).foregroundStyle(.secondary)
                 }
-                if !name.isEmpty { Text(latency(name)).font(.caption.monospacedDigit()).foregroundStyle(.secondary) }
+                if !name.isEmpty {
+                    VStack(alignment: .trailing, spacing: 3) {
+                        Text(latency(name))
+                        Text(download(name))
+                    }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                }
             }.padding(.vertical, 5).contentShape(Rectangle())
         }.buttonStyle(.plain).disabled(model.testing || model.working || model.state == .connecting || model.state == .disconnecting)
     }
@@ -263,6 +273,17 @@ struct NodePanel: View {
         case .queued: return "排队中"
         case .testing: return "正在测"
         default: return "失败"
+        }
+    }
+
+    private func download(_ name: String) -> String {
+        guard let sample = model.metadata[name], let status = sample.downloadStatus else { return "下载未测" }
+        switch status {
+        case .done: return sample.downloadMbps.map { "↓ \($0.formatted(.number.precision(.fractionLength(2)))) Mbps" } ?? "下载失败"
+        case .queued: return "下载排队中"
+        case .testing: return "正在测下载"
+        case .failed: return "下载失败"
+        case .skipped: return "下载未入围"
         }
     }
 }

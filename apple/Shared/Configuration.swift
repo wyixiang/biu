@@ -151,11 +151,22 @@ enum BiuConfiguration {
             "external-controller": "127.0.0.1:\(session.controller)", "secret": session.secret,
             "geodata-mode": true, "log-level": "info", "find-process-mode": "off", "ipv6": true,
             "proxy-providers": [SessionDescriptor.subscriptionProvider: ["type": "file", "path": "nodes.yaml", "exclude-filter": notice]],
-            "proxy-groups": [["name": SessionDescriptor.selector, "type": "select", "proxies": ["REJECT"],
-                              "use": [SessionDescriptor.subscriptionProvider]]],
             "rules": rules
         ]
+        var groups: [[String: Any]] = [["name": SessionDescriptor.selector, "type": "select", "proxies": ["REJECT"],
+                                        "use": [SessionDescriptor.subscriptionProvider]]]
         if let proxy = session.proxy { config["mixed-port"] = proxy }
+        if let ports = session.downloadPorts {
+            groups += ports.indices.map {
+                ["name": session.downloadGroup($0), "type": "select", "proxies": ["REJECT"],
+                 "use": [SessionDescriptor.subscriptionProvider]]
+            }
+            config["tunnels"] = ports.enumerated().map { slot, port -> [String: Any] in
+                ["network": ["tcp"], "address": "127.0.0.1:\(port)",
+                 "target": "\(NodeDownloadProbe.host):443", "proxy": session.downloadGroup(slot)]
+            }
+        }
+        config["proxy-groups"] = groups
         if tunnel {
             config["tun"] = ["enable": true, "device": "utun0", "stack": "gvisor",
                              "mtu": SessionDescriptor.mtu, "auto-route": false, "auto-detect-interface": false,
@@ -170,7 +181,7 @@ enum BiuConfiguration {
         return try JSONSerialization.data(withJSONObject: config, options: [.sortedKeys, .withoutEscapingSlashes])
     }
 
-    static func freePort(excluding: UInt16? = nil) throws -> UInt16 {
+    static func freePort(excluding: Set<UInt16> = []) throws -> UInt16 {
         for _ in 0..<8 {
             let fd = socket(AF_INET, SOCK_STREAM, 0)
             guard fd >= 0 else { throw BiuError.launchFailed }
@@ -184,7 +195,7 @@ enum BiuConfiguration {
             guard bound == 0 else { continue }
             let found = withUnsafeMutablePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) } }
             let port = UInt16(bigEndian: address.sin_port)
-            if found == 0, port != 0, port != excluding { return port }
+            if found == 0, port != 0, !excluding.contains(port) { return port }
         }
         throw BiuError.launchFailed
     }
@@ -192,11 +203,18 @@ enum BiuConfiguration {
     static func prepare(root: URL, profile: URL, shared: Data, mode: RoutingMode, selection: String, preferred: String?) throws -> SessionDescriptor {
         let controller = try freePort()
         #if os(macOS)
-        let proxy: UInt16? = try freePort(excluding: controller)
+        let proxy: UInt16? = try freePort(excluding: [controller])
         #else
         let proxy: UInt16? = nil
         #endif
-        let session = SessionDescriptor(id: UUID(), controller: controller, proxy: proxy,
+        var reserved: Set<UInt16> = [controller]
+        if let proxy { reserved.insert(proxy) }
+        let downloadPorts = try (0..<NodeDownloadProbe.workers).map { _ in
+            let port = try freePort(excluding: reserved)
+            reserved.insert(port)
+            return port
+        }
+        let session = SessionDescriptor(id: UUID(), controller: controller, proxy: proxy, downloadPorts: downloadPorts,
                                         secret: UUID().uuidString + UUID().uuidString, routing: mode,
                                         selection: selection, preferred: preferred)
         let directory = session.directory(in: root)

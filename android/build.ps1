@@ -1,7 +1,8 @@
 param(
     [Parameter(Mandatory)][string]$JnaAar,
-    [string]$MihomoArm64,
-    [string]$MihomoX64,
+    [ValidateSet('arm64-v8a', 'x86_64')][string[]]$Abi = @('arm64-v8a'),
+    [string]$GoExecutable = 'go',
+    [string]$AndroidNdk = $env:ANDROID_NDK_HOME,
     [string]$JavaHome = $env:JAVA_HOME,
     [string]$AndroidSdk = $env:ANDROID_HOME,
     [string]$R8Jar,
@@ -17,7 +18,7 @@ if (!$AndroidSdk) { $AndroidSdk = Join-Path $env:LOCALAPPDATA 'Android\Sdk' }
 $tools = Join-Path $AndroidSdk 'build-tools\34.0.0'
 $platform = Join-Path $AndroidSdk 'platforms\android-34\android.jar'
 $JnaAar = (Resolve-Path -LiteralPath $JnaAar).Path
-if (!$ValidateOnly -and !$MihomoArm64 -and !$MihomoX64) { throw 'Provide at least one official Android Mihomo .gz.' }
+if (!$ValidateOnly -and !$Abi) { throw 'Select at least one Android ABI.' }
 if ([bool]$GeoIp -ne [bool]$GeoSite) { throw 'Provide GeoIp and GeoSite together.' }
 if (!$ValidateOnly -and !$GeoIp) { throw 'Provide GeoIp and GeoSite for the APK routing assets.' }
 $build = Join-Path $PSScriptRoot ('build\' + [Guid]::NewGuid().ToString('N'))
@@ -82,22 +83,52 @@ $unsigned = Join-Path $build 'unsigned.apk'
 Run "$tools\aapt2.exe" @('link','-o',$unsigned,'-I',$platform,'--manifest',(Join-Path $PSScriptRoot 'AndroidManifest.xml'),'-A',$assets,$compiled)
 if ($ValidateOnly) { Write-Output 'Validated: Java compilation, DEX and resource linking'; return }
 
-function Install-Native([string]$Archive, [string]$Abi, [string]$Digest) {
-    if (!$Archive) { return }
-    $Archive = (Resolve-Path -LiteralPath $Archive).Path
-    if ((Get-FileHash -LiteralPath $Archive -Algorithm SHA256).Hash -ne $Digest) {
-        throw "Mihomo v1.19.34 digest mismatch ($Abi)"
+$coreModule = 'github.com/metacubex/mihomo'
+$moduleRoot = Join-Path (Split-Path -Parent $PSScriptRoot) 'apple\Engine'
+$core = & $GoExecutable -C $moduleRoot mod download -json $coreModule | Out-String | ConvertFrom-Json
+if ($LASTEXITCODE -ne 0 -or !$core.Dir) { throw 'Unable to download the pinned Mihomo source.' }
+$source = Join-Path $build 'mihomo'
+Copy-Item -LiteralPath $core.Dir -Destination $source -Recurse
+$androidListener = Get-Item -LiteralPath (Join-Path $source 'listener\sing_tun\server_android.go')
+$listenerCode = [IO.File]::ReadAllText($androidListener.FullName)
+$signature = 'func (l *Listener) buildAndroidRules(tunOptions *tun.Options) error {'
+if (!$listenerCode.Contains($signature)) { throw 'Review the Android VPN patch for this version of Mihomo.' }
+$appManagedTun = $signature + "`n" + @'
+	// Android VpnService has already applied app routing to this interface.
+	if tunOptions.FileDescriptor > 0 && !tunOptions.AutoRoute {
+		return nil
+	}
+'@
+$androidListener.IsReadOnly = $false
+[IO.File]::WriteAllText($androidListener.FullName, $listenerCode.Replace($signature, $appManagedTun))
+Copy-Item -LiteralPath (Join-Path $moduleRoot 'go.mod'),(Join-Path $moduleRoot 'go.sum') -Destination $build
+$modfile = "-modfile=$(Join-Path $build 'go.mod')"
+Run $GoExecutable @('-C',$moduleRoot,'mod','edit',$modfile,"-replace=$coreModule=$source")
+
+$goEnvironment = @{ GOOS = $env:GOOS; GOARCH = $env:GOARCH; CGO_ENABLED = $env:CGO_ENABLED; CC = $env:CC }
+try {
+    $env:GOOS = 'android'
+    foreach ($targetAbi in $Abi | Select-Object -Unique) {
+        $env:GOARCH = 'arm64'
+        $env:CGO_ENABLED = '0'
+        if ($targetAbi -eq 'x86_64') {
+            if (!$AndroidNdk) { throw 'Provide -AndroidNdk to build the x86_64 Android core.' }
+            $clang = Join-Path $AndroidNdk 'toolchains\llvm\prebuilt\windows-x86_64\bin\x86_64-linux-android28-clang.cmd'
+            if (!(Test-Path -LiteralPath $clang)) { throw 'The Android NDK is missing the x86_64 compiler.' }
+            $env:GOARCH = 'amd64'
+            $env:CGO_ENABLED = '1'
+            $env:CC = $clang
+        }
+        $out = Join-Path $stage "lib\$targetAbi"
+        New-Item -ItemType Directory -Path $out -Force | Out-Null
+        Run $GoExecutable @('-C',$moduleRoot,'build',$modfile,'-mod=readonly','-trimpath','-buildvcs=false',
+            '-tags=with_gvisor',"-ldflags=-s -w -X $coreModule/constant.Version=$($core.Version)",
+            '-o',(Join-Path $out 'libmihomo.so'),$coreModule)
+        Copy-Item -LiteralPath (Join-Path $jna "jni\$targetAbi\libjnidispatch.so") -Destination $out
     }
-    $out = Join-Path $stage "lib\$Abi"
-    New-Item -ItemType Directory -Path $out -Force | Out-Null
-    $source = [IO.File]::OpenRead($Archive)
-    $stream = [IO.Compression.GZipStream]::new($source, [IO.Compression.CompressionMode]::Decompress)
-    $destination = [IO.File]::Create((Join-Path $out 'libmihomo.so'))
-    try { $stream.CopyTo($destination) } finally { $destination.Dispose(); $stream.Dispose(); $source.Dispose() }
-    Copy-Item -LiteralPath (Join-Path $jna "jni\$Abi\libjnidispatch.so") -Destination $out
+} finally {
+    foreach ($name in $goEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name, $goEnvironment[$name]) }
 }
-Install-Native $MihomoArm64 'arm64-v8a' '48A71FC6A68E2909587176E0AB7185D8F2FAC298FA96CCDACF30EA86AB2359B5'
-Install-Native $MihomoX64 'x86_64' '99CE9A0226E12C718E749436D7AE0F35300B6E19F757EDD09994EFD1EAB5D2FF'
 $archive = [IO.Compression.ZipFile]::Open($unsigned, [IO.Compression.ZipArchiveMode]::Update)
 try {
     foreach ($entry in (Get-ChildItem -LiteralPath $dex -Filter '*.dex')) {

@@ -121,11 +121,11 @@ Windows 的 `status` 返回本机日志目录。`tunnel-YYYY-MM-DD.jsonl` 记录
 
 ### Android ARM64
 
-在 Android 9 或更新版本的 ARM64 手机安装 `Android/PersonalTunnel.apk`。首页展示 VPN 状态、当前实际节点、实时上下行和流量走势。导入订阅后，可在节点页测试延迟，并用「全部」「只看日本」「只看美国」、名称搜索和延迟排序筛选结果。地区筛选只影响节点列表。VPN 开关两种状态都从手机直连网络探测各候选节点，列表区分排队、正在测和已完成。
+在 Android 9 或更新版本的 ARM64 手机安装 `Android/PersonalTunnel.apk`。首页展示 VPN 状态、当前实际节点、实时上下行和流量走势。节点页的「测试节点」可在 VPN 连接和断开时运行。先测候选节点的延迟，再对延迟成功节点中最快的 30%（向上取整）和当前节点测下载，每个节点取样 512 KiB。列表显示延迟、下载速度和测量状态，可按地区、名称筛选或按延迟排序。地区筛选只影响显示，自动巡检仅测延迟。
 
 Android 自动选择按延迟选点。当前订阅有上一轮实测可用的节点时先用它，再直连复测；首次使用的订阅先测出可用节点再开始代理。当前节点比最快节点慢 50 ms 以内时继续使用。
 
-配置页支持直接导入和更新 HTTPS 订阅，也可导入本地 ClashMeta YAML。服务商提供额度时，会分别显示剩余流量、流量重置和套餐到期。分流策略可选 ikerRule、局域网直连规则、全局代理和直连。连接中可切换策略。选择直连策略时，应用流量仍交给 Android VPN 中的 Mihomo 处理，随后从本机直连目标。
+配置页支持直接导入和更新 HTTPS 订阅，也可导入本地 ClashMeta YAML。新版订阅通过校验后会刷新节点列表，同时显示新增和移除数量。VPN 连接期间可原地刷新，仍在订阅中的当前节点和测速结果会保留。服务商提供额度时，会分别显示剩余流量、流量重置和套餐到期。分流策略可选 ikerRule、局域网直连规则、全局代理和直连。连接中可切换策略。选择直连策略时，应用流量仍交给 Android VPN 中的 Mihomo 处理，随后从本机直连目标。
 
 ikerRule 与 Windows 共用 [公开配置](https://github.com/wyixiang/ikerRule/blob/main/rules/ikerRule.yaml)，可在配置页查看原文、导入本地规则或直接从 GitHub 收取。VPN 下次连接时读入新规则。工具页提供连接诊断、按应用分流、近期路由、外部资源、本机日志、Cloudflare 测速、STUN 检查、离线 GeoIP、Google API 检查、Switch 媒体导入和多机日志归并。设置可调整 MTU、IPv6、DoH、Hosts、局域网路由、通知与应用外观。
 
@@ -147,16 +147,16 @@ Windows 工程已通过编译，Android APK 已编译并签名。
 
 准备切换版本时，在旧版选择「保留连接并退出」，再打开脚本输出目录里的 `PersonalTunnel.exe`。首次从没有此功能的版本升级时，需要退出旧版后打开新版并重连。
 
-Android 使用 JDK 17 或更新版本、Android SDK Platform 34、Build Tools 34.0.0、D8 8.4.22、JNA 5.18.1 AAR、Mihomo ARM64 和 MetaCubeX 的两份 Geo 数据。日常自用可用脚本生成的本地调试签名。后续更新需要保留同一个密钥。
+Android 使用 JDK 17 或更新版本、Android SDK Platform 34、Build Tools 34.0.0、D8 8.4.22、Go 1.26.4 或更新版本、JNA 5.18.1 AAR 和 MetaCubeX 的两份 Geo 数据。构建脚本使用 `apple/Engine/go.mod` 锁定的 Mihomo 源码，Android 应用分流由系统 VPN 接口配置。构建默认生成 ARM64 APK。构建 x86_64 需要 Android NDK，传入 `-Abi x86_64 -AndroidNdk <目录>`。日常自用可用脚本生成的本地调试签名。后续更新需要保留同一个密钥。
 
 ```powershell
-.\android\build.ps1 -JnaAar .\jna-5.18.1.aar -MihomoArm64 .\mihomo-android-arm64-v8-v1.19.34.gz -GeoIp .\GeoIP.dat -GeoSite .\GeoSite.dat
+.\android\build.ps1 -JnaAar .\jna-5.18.1.aar -GeoIp .\GeoIP.dat -GeoSite .\GeoSite.dat
 ```
 
 ## 上游项目
 
 - 悠兔文档中心推荐的第三方客户端是 [Clash Party](https://github.com/mihomo-party-org/clash-party) 和 [Clash Meta for Android](https://github.com/MetaCubeX/ClashMetaForAndroid)。
-- 内核取自 [Mihomo v1.19.34 发布页](https://github.com/MetaCubeX/mihomo/releases/tag/v1.19.34)，对应 [Mihomo 源码](https://github.com/MetaCubeX/mihomo/tree/v1.19.34) 和 [GPL-3.0 许可证](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/LICENSE)。
+- 内核基于 [Mihomo v1.19.34 源码](https://github.com/MetaCubeX/mihomo/tree/v1.19.34)，按 [GPL-3.0 许可证](https://github.com/MetaCubeX/mihomo/blob/v1.19.34/LICENSE) 提供。
 - 地区分流数据来自 [MetaCubeX meta-rules-dat](https://github.com/MetaCubeX/meta-rules-dat)。下载测速使用 [Cloudflare Speedtest](https://github.com/cloudflare/speedtest) 的测试文件。
 - Android 使用 [JNA 5.18.1](https://github.com/java-native-access/jna/tree/5.18.1) 调用本机进程 API，[Android AAR](https://repo.maven.apache.org/maven2/net/java/dev/jna/jna/5.18.1/jna-5.18.1.aar) 由 Maven Central 发布。
 - [.NET Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/10.0)。
