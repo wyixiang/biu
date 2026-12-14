@@ -13,7 +13,7 @@ internal static class RoutingRules
     public const int SharedRulesMaxBytes = 256 * 1024;
     static string BundledIkerRulesPath => Path.Combine(AppContext.BaseDirectory, "rules", "ikerRule.yaml");
     static readonly UTF8Encoding Utf8 = new(false, true);
-    sealed record SharedRules(string Original, string[] Rules, int OverrideIndex, int ProxyFallback);
+    sealed record SharedRules(string Original, string[] Rules, int OverrideIndex, int ProxyFallback, int RegionalFallback);
 
     const string LoyalDirectory = "rulesets/loyalsoldier-cec50d048ba4";
     static readonly (string Name, string Behavior)[] LoyalProviders =
@@ -58,6 +58,7 @@ internal static class RoutingRules
         {
             var providers = new Dictionary<string, object>();
             DeliveryCache.Provider.Register(providers);
+            AdaptiveDirect.Provider.Register(providers);
             config["rule-providers"] = providers;
         }
     }
@@ -70,6 +71,7 @@ internal static class RoutingRules
         var ikerRules = IkerRules(overrideFile);
         var providers = AddLoyalProviders(config);
         DeliveryCache.Provider.Register(providers, reset: true);
+        AdaptiveDirect.Provider.Register(providers, reset: true);
         config["rules"] = (string[])["MATCH,REJECT", .. SwitchableBlocks.SelectMany(block => block.Rules), .. ikerRules];
         return ikerRules;
     }
@@ -87,8 +89,11 @@ internal static class RoutingRules
                 _ => throw new TunnelException("无法读取此路由策略。")
             };
         }
-        if (source == "deliveryCache")
-            return loadedIkerRules is not null && mode == "ikerRule" ? DeliveryCache.Provider.Applied : [];
+        if (source is "deliveryCache" or "adaptiveDirect")
+        {
+            if (loadedIkerRules is null || mode != "ikerRule") return [];
+            return (source == "deliveryCache" ? DeliveryCache.Provider : AdaptiveDirect.Provider).Applied;
+        }
         if (source == "loyalRules") return LoyalRules;
         if (source == "ikerConfig") return LoadSharedRules().Original.Split(["\r\n", "\n", "\r"], StringSplitOptions.None);
         if (source == "overrides") return File.Exists(OverridePath) ? File.ReadLines(OverridePath) : [];
@@ -125,6 +130,7 @@ internal static class RoutingRules
         // Bare-IP cache entries belong immediately before the final proxy fallback.
         // Preserve every earlier explicit domain, network and local exception.
         rules.Insert(shared.ProxyFallback, DeliveryCache.Rule);
+        rules.Insert(shared.RegionalFallback, AdaptiveDirect.Rule);
         rules.InsertRange(shared.OverrideIndex, ReadOverrides(overrideFile));
         return rules.ToArray();
     }
@@ -181,6 +187,7 @@ internal static class RoutingRules
         int number = 0;
         int overrideIndex = -1;
         bool header = false;
+        int? regionalFallback = null;
         int proxyFallback = -1;
         bool rejectFallback = false;
         while (reader.ReadLine() is { } raw)
@@ -217,13 +224,15 @@ internal static class RoutingRules
             }
             else if (proxyFallback < 0 && IsSharedRule(fields))
             {
+                if (overrideIndex >= 0 && fields is ["GEOSITE", AdaptiveDirect.RegionalGroup, "PROXY"])
+                    regionalFallback ??= rules.Count;
                 if (fields[2] == "PROXY") fields[2] = CoreSession.Group;
                 rules.Add(string.Join(',', fields));
             }
             else throw InvalidShared(number);
         }
         if (!rejectFallback) throw new TunnelException("ikerRule.yaml 缺少本机例外位置或末尾的代理和拒绝规则。");
-        return new(original, rules.ToArray(), overrideIndex, proxyFallback);
+        return new(original, rules.ToArray(), overrideIndex, proxyFallback, regionalFallback ?? proxyFallback);
     }
 
     static bool IsSharedRule(string[] fields)

@@ -17,7 +17,7 @@ internal sealed class WebConnectionMonitor
     long lastSample;
     bool? available;
 
-    public void Capture(JsonElement snapshot, string policy)
+    public void Capture(JsonElement snapshot, string policy, AdaptiveDirect? adaptive)
     {
         var now = Stopwatch.GetTimestamp();
         if (available == true && Stopwatch.GetElapsedTime(lastSample, now) < SampleInterval) return;
@@ -25,7 +25,7 @@ internal sealed class WebConnectionMonitor
         if (available != true) log.Write("monitor_ready", new { policy });
         available = true;
         lastSample = now;
-        Observe(list.Connections ?? [], now, policy);
+        Observe(list.Connections ?? [], now, policy, adaptive);
     }
 
     public void Unavailable(Exception ex)
@@ -35,7 +35,7 @@ internal sealed class WebConnectionMonitor
         active.Clear();
     }
 
-    internal void Observe(Connection?[] connections, long timestamp, string policy)
+    internal void Observe(Connection?[] connections, long timestamp, string policy, AdaptiveDirect? adaptive = null)
     {
         var seen = new HashSet<Guid>();
         foreach (var item in connections)
@@ -66,6 +66,10 @@ internal sealed class WebConnectionMonitor
                 Stopwatch.GetElapsedTime(since, timestamp) >= NoDownloadThreshold)
             {
                 Write("no_download_progress", observed, timestamp, policy, item.Upload, item.Download);
+                if (policy == "ikerRule" && route == "DIRECT" && item.Rule == "RuleSet" &&
+                    item.RulePayload == AdaptiveDirect.Name && observed.Download == 0)
+                    adaptive?.Failed(target, port, TrafficAudit.ToolName(metadata.Process) ??
+                        TrafficAudit.ToolName(metadata.ProcessPath));
                 observed.Reported = true;
             }
         }
@@ -83,7 +87,7 @@ internal sealed class WebConnectionMonitor
             observed.Route, observed.Rule, observed.RulePayload, policy, uploadBytes = upload, downloadBytes = download,
             waitedMs = observed.WaitingSince is { } since ? (long?)Stopwatch.GetElapsedTime(since, timestamp).TotalMilliseconds : null });
 
-    static int? WebPort(JsonElement value)
+    internal static int? WebPort(JsonElement value)
     {
         int number;
         return ((value.ValueKind == JsonValueKind.String && int.TryParse(value.GetString(), out number)) ||
@@ -93,7 +97,8 @@ internal sealed class WebConnectionMonitor
     internal sealed record ConnectionList(Connection?[]? Connections);
     internal sealed record Connection(Guid Id, Metadata? Metadata, long Upload, long Download, string[]? Chains,
         string? Rule, string? RulePayload);
-    internal sealed record Metadata(string? Network, string? Host, JsonElement DestinationPort, string? DestinationIP = null);
+    internal sealed record Metadata(string? Network, string? Host, JsonElement DestinationPort, string? DestinationIP = null,
+        string? Process = null, string? ProcessPath = null);
 
     sealed class Observation(Guid id, string target, int port, string route, string? rule, string? rulePayload)
     {

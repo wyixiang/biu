@@ -22,15 +22,15 @@ internal sealed partial class RoutingLog
     internal RoutingLog(string directory) => this.directory = directory;
 
     // These are the payloads from the bundled Mihomo's local log stream.
-    [GeneratedRegex("""^\[(?<protocol>TCP|UDP)\] .+? --> (?<endpoint>\S+) match (?<rule>[A-Za-z]+)(?:\((?<value>[^)]{0,253})\))? using (?<route>DIRECT|Tunnel|REJECT)(?=\[|$)""",
+    [GeneratedRegex("""^\[(?<protocol>TCP|UDP)\] (?<source>.+?) --> (?<endpoint>\S+) match (?<rule>[A-Za-z]+)(?:\((?<value>[^)]{0,253})\))? using (?<route>DIRECT|Tunnel|REJECT)(?=\[|$)""",
         RegexOptions.CultureInvariant)]
     private static partial Regex Success();
 
-    [GeneratedRegex("""^\[(?<protocol>TCP|UDP)\] dial (?<route>DIRECT|Tunnel|REJECT) \(match (?<rule>[A-Za-z]+)(?:/(?<value>[^)]{0,253}))?\) .+? --> (?<endpoint>\S+) error:""",
+    [GeneratedRegex("""^\[(?<protocol>TCP|UDP)\] dial (?<route>DIRECT|Tunnel|REJECT) \(match (?<rule>[A-Za-z]+)(?:/(?<value>[^)]{0,253}))?\) (?<source>.+?) --> (?<endpoint>\S+) error:""",
         RegexOptions.CultureInvariant)]
     private static partial Regex Failure();
 
-    public void Capture(string? type, string line, string policy, DeliveryCache? cache = null)
+    public void Capture(string? type, string line, string policy, DeliveryCache? cache = null, AdaptiveDirect? adaptive = null)
     {
         if (line.Length > 8192) return;
         bool failed = type is "warn" or "warning";
@@ -51,6 +51,17 @@ internal sealed partial class RoutingLog
         if (policy == "ikerRule" && record.Protocol == "TCP")
         {
             cache?.Observe(host, port, record.Route, record.Rule, record.Value);
+            if (adaptive is not null)
+            {
+                var source = match.Groups["source"].Value;
+                int start = source.IndexOf('(');
+                string? tool = start > 0 && source.EndsWith(')')
+                    ? TrafficAudit.ToolName(source[(start + 1)..^1]) : null;
+                if (failed && record.Route == "DIRECT" && record.Rule == "RuleSet" && record.Value == AdaptiveDirect.Name)
+                    adaptive.Failed(host, port, tool);
+                else if (!failed && record.Route == "PROXY")
+                    adaptive.Observe(host, tool, port, record.Rule, record.Value, 0);
+            }
         }
         var now = DateTimeOffset.Now;
         long window = now.ToUnixTimeSeconds() / 30;

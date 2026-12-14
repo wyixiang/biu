@@ -71,6 +71,9 @@ try
     var overridden = RoutingRules.IkerRules(exceptions, bundled);
     var manual = Array.IndexOf(overridden, RoutingRules.ReadOverrides(exceptions).Single());
     var cacheIndex = Array.IndexOf(overridden, DeliveryCache.Rule);
+    var adaptiveIndex = Array.IndexOf(overridden, AdaptiveDirect.Rule);
+    Check(manual >= 0 && manual < adaptiveIndex && adaptiveIndex < cacheIndex,
+        "temporary verified rules cannot override a manual proxy");
     Check(manual >= 0 && manual < cacheIndex && cacheIndex < Array.IndexOf(overridden, $"MATCH,{CoreSession.Group}"),
         "manual proxy takes precedence over delivery cache and final fallback");
 }
@@ -101,20 +104,25 @@ dir = Directory.CreateTempSubdirectory("biu-routing-tests-").FullName;
 try
 {
     using var amounts = new TrafficAudit(dir);
+    var samplePolicy = new AdaptiveDirect(new(), dir);
     var flowId = Guid.NewGuid();
-    JsonElement Flow(long bytes) => JsonSerializer.SerializeToElement(new
+    JsonElement Flow(long bytes, object? port = null) => JsonSerializer.SerializeToElement(new
     {
         uploadTotal = 0, downloadTotal = bytes, connections = new[] { new {
             id = flowId, upload = 0, download = bytes, chains = new[] { "selected", "Tunnel" },
-            rule = "Match", metadata = new { process = "Transfer.exe", network = "tcp", destinationIP = "8.8.8.8", destinationPort = "443" }
+            rule = "Match", metadata = new { process = "Transfer.exe", network = "tcp", destinationIP = "8.8.8.8", destinationPort = port ?? "443" }
         } }
     });
-    amounts.Capture(Flow(0), now, true);
-    amounts.Capture(Flow(20 * 1024 * 1024), now.AddSeconds(1), true);
-    amounts.Capture(Flow(20 * 1024 * 1024), now.AddSeconds(2), true);
-    Check(amounts.HasRecentTransfer("selected", now.AddSeconds(2)) &&
+    amounts.Capture(Flow(0), now, true, samplePolicy);
+    amounts.Capture(Flow(20 * 1024 * 1024), now.AddSeconds(1), true, samplePolicy);
+    amounts.Capture(Flow(20 * 1024 * 1024), now.AddSeconds(2), true, samplePolicy);
+    samplePolicy.Drain(now.AddSeconds(2));
+    Check(samplePolicy.Next() == null && amounts.HasRecentTransfer("selected", now.AddSeconds(2)) &&
         !amounts.HasRecentTransfer("other", now.AddSeconds(2)) && !amounts.HasRecentTransfer("selected", now.AddSeconds(27)),
         "real flow suppresses redundant health probe only on current node, unchanged counters not billed twice");
+    amounts.Capture(Flow(33 * 1024 * 1024, 443), now.AddSeconds(3), true, samplePolicy);
+    samplePolicy.Drain(now.AddSeconds(3));
+    Check(samplePolicy.Next() is { Tool: "transfer.exe", Host: "8.8.8.8", Port: 443 }, "live connection deltas trigger a check");
     using (var health = new TrafficAudit(Path.Combine(dir, "health")))
     {
         health.Capture(Flow(0), now, false);
@@ -151,5 +159,87 @@ try
     restarted.Observe("c", false);
     restarted.Finish(true);
     Check(restarted.Pending, "a second failure of a recovered node survives an older refresh");
+
+    var adaptive = new AdaptiveDirect(new(), dir);
+    const int mib = 1024 * 1024;
+    const string host = "8.8.8.8";
+    void Feed(int size, string tool = "test.exe", string target = host, string rule = "Match", int port = 443) =>
+        adaptive.Observe(target, tool, port, rule, "", (long)size * mib);
+    Feed(50, target:"10.0.0.7");
+    Feed(90, target:"github.com");
+    Feed(90, rule:"IPCIDR");
+    Feed(90, port:8080);
+    Feed(90, tool:"bad,rule.exe");
+    Feed(16);
+    Feed(16, "other.exe");
+    adaptive.Drain(now);
+    Check(adaptive.Next() == null, "ignore LAN, explicit routes, unsupported ports, unrelated tools");
+    Feed(16);
+    adaptive.Drain(now.AddMinutes(11));
+    Check(adaptive.Next() == null, "old bytes expire");
+    Feed(16);
+    adaptive.Drain(now.AddMinutes(12));
+    var key = adaptive.Next()!.Value;
+    adaptive.Complete(key, true, instant);
+    Check(adaptive.Rules(instant) is ["AND,((NETWORK,TCP),(DST-PORT,443),(IP-CIDR,8.8.8.8/32,no-resolve),(PROCESS-NAME,test.exe))"],
+        "traffic threshold scopes verified rules to executable, port and exact IP");
+    Check(adaptive.Rules(instant.AddMinutes(31)).Length == 0, "temporary rule expires");
+    var routing = new RoutingLog(dir);
+    routing.Capture("warning", "[TCP] dial DIRECT (match RuleSet/verified-direct) 127.0.0.1:123(test.exe) --> 8.8.8.8:443 error: timeout", "ikerRule", adaptive:adaptive);
+    Feed(80);
+    adaptive.Drain(instant.AddMinutes(1));
+    Check(adaptive.Rules(instant.AddMinutes(1)).Length == 0 && adaptive.Next() == null, "dial failure restores previous route and cools down");
+    routing.Capture("info", "[TCP] 127.0.0.1:111(SomeSoftwareUpdater.exe) --> static.vendor.org:443 match Match using Tunnel[x]", "ikerRule", adaptive:adaptive);
+    adaptive.Drain(instant);
+    Check(adaptive.Next() is { Tool: "somesoftwareupdater.exe" }, "vendor-independent update detection from short connections");
+    adaptive.Complete(adaptive.Next()!.Value, false, instant);
+    Check(adaptive.Rules(instant).Length == 0, "failed direct check never publishes");
+    adaptive.Observe("update.vendor.org", "editor.exe", 443, "GeoSite", "geolocation-!cn", 32);
+    adaptive.Drain(instant);
+    Check(adaptive.Next() is { Host: "update.vendor.org" }, "update domain on regular app");
+    adaptive.Complete(adaptive.Next()!.Value, true, instant);
+    var monitor = new WebConnectionMonitor(dir);
+    var link = new WebConnectionMonitor.Connection(Guid.NewGuid(),
+        new("tcp", "update.vendor.org", JsonSerializer.SerializeToElement("443")), 100, 0, ["DIRECT"], "RuleSet", AdaptiveDirect.Name);
+    monitor.Observe([link], 0, "ikerRule", adaptive);
+    monitor.Observe([link], System.Diagnostics.Stopwatch.Frequency * 13, "ikerRule", adaptive);
+    adaptive.Drain(instant.AddSeconds(13));
+    Check(adaptive.Rules(instant.AddSeconds(13)).Length == 0, "no initial response revokes direct route");
+    var shared = new AdaptiveDirect(new(), dir);
+    foreach (string tool in new[] { "first.exe", "second.exe" })
+    {
+        shared.Observe(host, tool, 443, "Match", null, 50L * mib);
+        shared.Drain(instant);
+        shared.Complete(shared.Next()!.Value, true, instant);
+    }
+    routing.Capture("warning", "[TCP] dial DIRECT (match RuleSet/verified-direct) 127.0.0.1:111(First.EXE) --> 8.8.8.8:443 error: timeout",
+        "ikerRule", adaptive:shared);
+    shared.Drain(instant);
+    Check(shared.Rules(instant).SequenceEqual([new AdaptiveDirect.Key(host,"second.exe",443).ToRule()]),
+        "failure on one executable does not revoke a second executable on the same endpoint");
+    var stalled = link with { Id = Guid.NewGuid(), Metadata = new("tcp", "", JsonSerializer.SerializeToElement(443),
+        host, ProcessPath: @"C:\Apps\First.exe") };
+    monitor.Observe([stalled], 0, "ikerRule", shared);
+    monitor.Observe([stalled], System.Diagnostics.Stopwatch.Frequency * 13, "ikerRule", shared);
+    shared.Drain(instant.AddSeconds(13));
+    Check(shared.Rules(instant.AddSeconds(13)).Length == 1, "a late stall from an old connection respects the executable");
+    var settingsFile = Path.Combine(dir, "adaptive-direct.json");
+    Check(DirectSettings.Load(settingsFile) == new DirectSettings(), "absent settings use defaults");
+    File.WriteAllText(settingsFile, """{"enabled":false}""");
+    Check(!DirectSettings.Load(settingsFile).Enabled, "partial settings preserve explicit opt-out");
+    File.WriteAllText(settingsFile, """{"enable":false}""");
+    Check(!DirectSettings.Load(settingsFile).Enabled, "a misspelled opt-out cannot silently enable direct requests");
+    File.WriteAllText(settingsFile, """{"thresholdMiB":0}""");
+    Check(!DirectSettings.Load(settingsFile).Enabled, "invalid direct thresholds disable probing");
+    var blocked = new AdaptiveDirect(new(Enabled:false), dir);
+    blocked.Observe("update.vendor.org", "updater.exe", 443, "Match", null, 99L * mib);
+    blocked.Drain(instant);
+    Check(blocked.Next() is null, "disabled policy never queues direct probes");
+    var separated = new AdaptiveDirect(new(), dir);
+    separated.Observe(host, "tool.exe", 80, "Match", null, 16L * mib);
+    separated.Observe(host, "tool.exe", 443, "Match", null, 16L * mib);
+    separated.Drain(instant);
+    Check(separated.Next() is null, "download thresholds are independent across ports");
+    Check(!await AdaptiveDirect.Check(new("127.0.0.1", "updater.exe", 443), default), "refuse probe to local address");
 }
 finally { Directory.Delete(dir, true); }

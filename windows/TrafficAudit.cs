@@ -73,7 +73,7 @@ internal sealed class TrafficAudit(string directory) : IDisposable
             return transfers.TryGetValue(node, out var at) && now >= at && now - at < TransferWindow;
     }
 
-    public void Capture(JsonElement snapshot, DateTimeOffset now, bool ikerRule)
+    public void Capture(JsonElement snapshot, DateTimeOffset now, bool ikerRule, AdaptiveDirect? adaptive = null)
     {
         if (!ReadCounter(snapshot, "uploadTotal", out long up) ||
             !ReadCounter(snapshot, "downloadTotal", out long down) ||
@@ -122,6 +122,11 @@ internal sealed class TrafficAudit(string directory) : IDisposable
                     var metadata = connection.GetProperty("metadata");
                     string? tool = ToolName(String(metadata, "process")) ?? ToolName(String(metadata, "processPath"));
                     bucket.Add(added, tool);
+                    if (adaptive is not null && key.ViaProxy && added.Download > 0 && String(metadata, "network") == "tcp"
+                        && metadata.TryGetProperty("destinationPort", out var portValue)
+                        && WebConnectionMonitor.WebPort(portValue) is { } port)
+                        adaptive.Observe(key.Target, tool, port, String(connection, "rule"),
+                            String(connection, "rulePayload"), added.Download);
                 }
             }
             previous = current;

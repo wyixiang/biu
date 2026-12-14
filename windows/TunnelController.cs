@@ -111,8 +111,7 @@ internal sealed class TunnelController : IDisposable
                 routingMode, selectedNode, Quota.SourceId(activeSubscription), schedule.NextTop, schedule.NextFull,
                 schedule.NextRecovery);
             stage = "wait_for_helper";
-            await TunnelHandoff.Hold(snapshot);
-            current.ReleaseToHelper();
+            await current.HoldForHelper(snapshot);
             manageProxy = false;
             diagnostics.Write("handoff_held", new { handoffId = id, mode, current.ProxyPort });
             return Result(true, "当前连接已由后台助手保留。");
@@ -127,7 +126,7 @@ internal sealed class TunnelController : IDisposable
     public async Task PrepareResume(HeldTunnel held)
     {
         var proxy = held.Mode == "proxy" ? SystemProxy.Resume(held.Core.ProxyPort) : null;
-        var resumed = await CoreSession.Resume(held.Core, held.RoutingMode);
+        var resumed = await CoreSession.Resume(held.Core, held.RoutingMode, held.Mode == "tun");
         session = resumed.Session;
         systemProxy = proxy;
         nodes = resumed.Nodes;
@@ -189,7 +188,7 @@ internal sealed class TunnelController : IDisposable
             Task.FromResult(StartLatencyReport(request.Argument)),
         "latency-status" => Task.FromResult(Result(true, Report is null ? "还没有测速记录。" : "节点测速结果。") with { Report = Report }),
         "latency-cancel" => Task.FromResult(CancelLatencyReport()),
-        "list-rules" when request.Argument is "rules" or "overrides" or "ikerConfig" =>
+        "list-rules" when request.Argument is "rules" or "overrides" or "ikerConfig" or "adaptiveDirect" =>
             Task.FromResult(ListRules(request.Argument)),
         "reload-rules" => Run("正在加载分流规则…", async () =>
         {

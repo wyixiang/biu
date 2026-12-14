@@ -82,6 +82,29 @@ ikerRule 由独立的 [公开共享配置](https://github.com/wyixiang/ikerRule/
 
 Windows 的 ikerRule 对 Windows Update、Edge 更新和传递优化服务使用专用直连域名。对于[直接访问缓存 IP 的下载](https://learn.microsoft.com/en-us/windows/deployment/do/waas-delivery-optimization-faq)，biu 从本机 Windows 传递优化任务读取缓存地址，只为来源域名有明确直连规则的任务生成单个公网 IP 的 TCP 80 规则。可以在「查看规则 → 微软更新缓存（本机）」查看。地址不写入共享配置。手动例外和明确的网络规则优先，发现服务不可用时尝试撤销旧的缓存地址。连接时及之后每两分钟重新查询，命中直连域名规则或裸 IP 的 HTTP 代理兜底时会提前复查。系统尚未报告地址时，首个请求可能仍走代理。规则只影响新连接。
 
+#### Windows 自动验证直连
+
+Windows 系统代理下，ikerRule 会核对使用默认代理出口的公网 TCP 80 或 443 连接。按进程文件名、目标和端口分别累计下载量。满足以下任一条件时触发验证。
+
+- 没有域名的公网 IP 在近 10 分钟内累计下载至少 32 MiB。
+- 进程名符合独立更新器的命名习惯，或目标的首个域名标签指向更新服务。短连接也能通过路由日志触发。
+
+只有地区兜底或最终兜底的代理请求参与。手动例外、特定站点的强制代理和其他路由模式优先。TUN 下普通请求可能绕回隧道，当前暂停自动验证。无法识别进程时保留原策略。
+
+验证会从本机向目标根路径直接发起两次 HEAD 请求，目标可看到本机的出口 IP。请求不带原业务路径、参数、Cookie 或凭据，不跟随跳转。HTTP 要求成功响应。HTTPS 会校验证书，根路径的重定向、404 或 405 也能证明服务可达。通过后，仅同一进程名、精确目标和端口的新连接临时直连 30 分钟。已开始的下载保留原连接。验证失败、临时直连拨号失败，或发出请求至少 12 秒仍无首次下行时，保留或恢复原策略，15 分钟内不重复尝试。能识别应用时只撤销该程序的临时规则，失败记录缺少进程信息时会撤销该目标和端口的临时规则。验证只说明服务可达，无法保证实际文件下载速度。
+
+在「查看规则 → 已验证直连（本机）」或命令行 `rules list --verified` 查看临时规则。决策保存在本地 `logs\adaptive-YYYY-MM-DD.jsonl`，不写入共享配置。保留连接并退出时先撤销临时规则，接回连接、重连或重新加载时重新评估。可在 `%LOCALAPPDATA%\PersonalTunnel\adaptive-direct.json` 调整以下默认值，执行 `rules reload` 后生效。将 `enabled` 设为 `false` 可关闭。配置字段拼写错误、数值超出范围或文件不可读时暂停自动验证。
+
+```json
+{
+  "enabled": true,
+  "thresholdMiB": 32,
+  "windowMinutes": 10,
+  "leaseMinutes": 30,
+  "retryMinutes": 15
+}
+```
+
 #### 本机例外与多机日志
 
 本机例外文件为 `%LOCALAPPDATA%\PersonalTunnel\routing-overrides.txt`。每行可写 `DOMAIN`、`DOMAIN-SUFFIX`、`IP-CIDR` 或 `IP-CIDR6`，后接目标和 `DIRECT` 或 `PROXY`。以 `#` 开头的行是注释。用 `rules check --file <路径>` 校验候选文件，例外在下次连接时生效。路由日志在同一目录的 `logs` 下，按日生成 JSONL，记录目标域名或 IP、命中规则、出口和连接结果。日志去除 URL 路径和查询参数，保留 14 天，每天约 8 MB 上限。
@@ -144,6 +167,12 @@ ikerRule 与 Windows 共用 [公开配置](https://github.com/wyixiang/ikerRule/
 订阅地址在本机由 Windows DPAPI 或 Android Keystore 加密保存，后续可直接更新。节点 YAML 保存在应用数据目录。默认延迟测速目标为 `www.gstatic.com`。
 
 Windows 工程已通过编译，Android APK 已编译并签名。
+
+在 Windows 上使用 .NET 10 SDK 执行以下回归检查。默认使用临时目录和模拟连接数据，不切换系统代理。附加 `-- --live` 可同时检查本机 Windows 传递优化缓存地址的数量。
+
+```powershell
+dotnet run --project tests/windows/Biu.Windows.Tests.csproj -c Release
+```
 
 ## 源码构建
 

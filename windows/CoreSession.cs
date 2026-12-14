@@ -84,9 +84,9 @@ internal sealed class CoreSession : IDisposable
             secret, probePort, probePassword, reportPorts[0], reportPassword, LoadedIkerRules, reportPorts[1..]);
     }
 
-    public static async Task<(CoreSession Session, string[] Nodes, string ActiveNode)> Resume(HeldCore held, string policy)
+    public static async Task<(CoreSession Session, string[] Nodes, string ActiveNode)> Resume(HeldCore held, string policy, bool tun)
     {
-        var candidate = new CoreSession(held) { logPolicy = policy };
+        var candidate = new CoreSession(held) { logPolicy = policy, usingTun = tun };
         try
         {
             candidate.process = held.OpenProcess(candidate.job);
@@ -125,7 +125,32 @@ internal sealed class CoreSession : IDisposable
         }
     }
 
-    public void ReleaseToHelper() => ownsCore = false;
+    public async Task HoldForHelper(HeldTunnel snapshot)
+    {
+        try
+        {
+            await ClearTemporaryRules();
+            await TunnelHandoff.Hold(snapshot);
+            ownsCore = false;
+        }
+        catch
+        {
+            if (!logReader.IsCancellationRequested) StartRuleMonitors();
+            throw;
+        }
+    }
+
+    // The background helper only keeps Mihomo alive. It has no lease timer,
+    // so revoke dynamic routes before handing off an otherwise long-lived core.
+    internal async Task ClearTemporaryRules()
+    {
+        ruleMonitors?.Cancel();
+        adaptive = null;
+        if (LoadedIkerRules?.Contains(AdaptiveDirect.Rule) == true)
+            await AdaptiveDirect.Provider.Replace(api, [], logReader.Token);
+        if (LoadedIkerRules?.Contains(DeliveryCache.Rule) == true)
+            await DeliveryCache.Provider.Replace(api, [], logReader.Token);
+    }
 
     public static async Task<SubscriptionProfile> Download(string raw)
     {
@@ -220,6 +245,7 @@ internal sealed class CoreSession : IDisposable
         if (!File.Exists(Core)) throw new TunnelException("请将官方 Mihomo 内核 mihomo.exe 放到程序目录。");
         if (!File.Exists(provider)) throw new TunnelException("请先导入 ClashMeta 订阅。");
         Directory.CreateDirectory(Home);
+        usingTun = tun;
         if (!auxiliary) RoutingRules.InstallGeoData();
         var ports = new HashSet<int>();
         int AllocatePort()
@@ -301,19 +327,29 @@ internal sealed class CoreSession : IDisposable
         var token = logReader.Token;
         _ = MonitorRoutingLog(token);
         _ = Task.Run(() => MonitorTrafficAudit(token), token);
-        StartDeliveryMonitor();
+        StartRuleMonitors();
     }
 
+    bool usingTun;
+    volatile AdaptiveDirect? adaptive;
     readonly DeliveryCache delivery = new();
-    CancellationTokenSource? deliveryMonitor;
-    void StartDeliveryMonitor()
+    CancellationTokenSource? ruleMonitors;
+    void StartRuleMonitors()
     {
-        deliveryMonitor?.Cancel();
-        deliveryMonitor?.Dispose();
-        deliveryMonitor = CancellationTokenSource.CreateLinkedTokenSource(logReader.Token);
-        var token = deliveryMonitor.Token;
+        ruleMonitors?.Cancel();
+        ruleMonitors?.Dispose();
+        ruleMonitors = CancellationTokenSource.CreateLinkedTokenSource(logReader.Token);
+        var token = ruleMonitors.Token;
         if (LoadedIkerRules is { } policy && policy.Contains(DeliveryCache.Rule))
             _ = Task.Run(() => delivery.Monitor(api, policy, token), token);
+        adaptive = null;
+        // With TUN, an ordinary socket can re-enter the tunnel and give false evidence of direct reachability.
+        if (!usingTun && LoadedIkerRules?.Contains(AdaptiveDirect.Rule) == true)
+        {
+            var monitor = new AdaptiveDirect(DirectSettings.Load());
+            adaptive = monitor;
+            _ = Task.Run(() => monitor.Run(api, () => logPolicy == "ikerRule", token), token);
+        }
     }
 
     internal void FlushTrafficAudit() => trafficAudit.Flush();
@@ -343,8 +379,8 @@ internal sealed class CoreSession : IDisposable
                     using var response = await client.GetAsync("connections", token);
                     response.EnsureSuccessStatusCode();
                     using var snapshot = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(token), cancellationToken: token);
-                    trafficAudit.Capture(snapshot.RootElement, DateTimeOffset.UtcNow, policy == "ikerRule" && logPolicy == policy);
-                    web.Capture(snapshot.RootElement, policy);
+                    trafficAudit.Capture(snapshot.RootElement, DateTimeOffset.UtcNow, policy == "ikerRule" && logPolicy == policy, adaptive);
+                    web.Capture(snapshot.RootElement, policy, adaptive);
                 }
                 catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException ||
                     (ex is OperationCanceledException && !token.IsCancellationRequested)) { web.Unavailable(ex); }
@@ -378,7 +414,7 @@ internal sealed class CoreSession : IDisposable
                         using var entry = JsonDocument.Parse(line);
                         var type = entry.RootElement.GetProperty("type").GetString();
                         if (entry.RootElement.GetProperty("payload").GetString() is { } payload)
-                            log.Capture(type, payload, logPolicy, delivery);
+                            log.Capture(type, payload, logPolicy, delivery, adaptive);
                     }
                 }
                 catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException) { }
@@ -481,7 +517,7 @@ internal sealed class CoreSession : IDisposable
         using var before = await ReadTunnelGroup();
         var selected = before.RootElement.GetProperty("now").GetString()
             ?? throw new TunnelException("无法确认当前节点。");
-        deliveryMonitor?.Cancel();
+        ruleMonitors?.Cancel();
         try
         {
             var payload = Config(apiPort, Path.GetFileName(Provider), false, false, out var rules);
@@ -509,7 +545,7 @@ internal sealed class CoreSession : IDisposable
         }
         finally
         {
-            if (!logReader.IsCancellationRequested && logPolicy != "switching") StartDeliveryMonitor();
+            if (!logReader.IsCancellationRequested && logPolicy != "switching") StartRuleMonitors();
         }
 
         async Task RestoreSelector()
@@ -757,7 +793,7 @@ internal sealed class CoreSession : IDisposable
     public void Dispose()
     {
         logReader.Cancel();
-        deliveryMonitor?.Dispose();
+        ruleMonitors?.Dispose();
         trafficAudit.Dispose();
         logReader.Dispose();
         job.Dispose();

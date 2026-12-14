@@ -25,7 +25,7 @@ const string usage = """
       latency start top3|full|any|japan|us  测前 3、自动选区全量或指定地区
       show latency                   打开节点与测速面板
       show rules                     查看路由匹配顺序、例外和内置规则集
-      rules list [--overrides | --iker-config]  查看生效规则、本机例外或共享配置
+      rules list [--overrides | --iker-config | --verified]  查看生效规则、本机例外或共享配置
       rules check [--file <路径> | --config <路径>]  用 Mihomo 校验分流规则
       rules reload                    在系统代理模式下重新加载已保存的规则
       rules update --file <路径>     校验并保存 ikerRule 配置
@@ -99,6 +99,7 @@ try
         ["show", "latency"] => new("show-latency"),
         ["show", "rules"] => new("show-rules"),
         ["rules", "list"] => new("list-rules", "rules"),
+        ["rules", "list", "--verified"] => new("list-rules", "adaptiveDirect"),
         ["rules", "list", "--overrides"] => new("list-rules", "overrides"),
         ["rules", "list", "--iker-config"] => new("list-rules", "ikerConfig"),
         ["import", "--url-stdin"] when Console.IsInputRedirected => new("import-url", Console.ReadLine()),
