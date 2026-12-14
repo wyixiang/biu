@@ -38,7 +38,7 @@ internal sealed class NodeCheckSchedule
     public void Complete(NodeCheckKind kind, DateTimeOffset now)
     {
         if (kind == NodeCheckKind.Full) NextFull = now + FullInterval;
-        if (kind == NodeCheckKind.Top || (kind == NodeCheckKind.Full && NextTop <= now))
+        if (kind is NodeCheckKind.Top or NodeCheckKind.Full)
             NextTop = now + TopInterval;
         if (kind == NodeCheckKind.Recovery) NextRecovery = null;
     }

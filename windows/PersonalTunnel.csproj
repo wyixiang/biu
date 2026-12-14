@@ -17,5 +17,6 @@
     <Content Include="Assets/Rules/loyalsoldier.zip;Assets/Rules/LICENSE.txt;Assets/Rules/SOURCE.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="../rules/ikerRule.yaml" Link="rules/ikerRule.yaml" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Compile Remove="cli/**/*.cs" />
+    <InternalsVisibleTo Include="Biu.Windows.Tests" />
   </ItemGroup>
 </Project>

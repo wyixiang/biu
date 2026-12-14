@@ -982,11 +982,12 @@ internal sealed class TunnelController : IDisposable
         if (download && !failures.TryBegin(now, poolUnavailable: true)) return false;
 
         nextSubscriptionRecovery = now + SubscriptionRecoveryInterval;
+        bool downloaded = false;
         try
         {
             var result = await Run("当前选区无可用节点，正在尝试恢复代理…", async () =>
             {
-                if (download) await ImportSubscription(Subscription);
+                if (download) downloaded = (await ImportSubscription(Subscription)).Ok;
 
                 // Keep the traffic selector on REJECT while both provider lists change.
                 await current.Select(CoreSession.Blocked);
@@ -1009,12 +1010,12 @@ internal sealed class TunnelController : IDisposable
                 return Result(true, "已在线加载新订阅，将重新检测当前选区");
             }, "在线恢复失败，将继续检测当前选区");
             if (!result.Ok) schedule.RecheckAt(DateTimeOffset.Now + SubscriptionRecoveryInterval);
-            diagnostics.Write("subscription_recovery", new { roundId, region = optimizer.Region, downloaded = download,
+            diagnostics.Write("subscription_recovery", new { roundId, region = optimizer.Region, downloaded,
                 outcome = result.Ok ? "applied" : "failed", nodes = nodes.Length, proxyPaused = activeNode == CoreSession.Blocked });
             RecordSubscriptionEvent($"当前选区无可用节点 · {result.Message}");
             return result.Ok || activeNode == CoreSession.Blocked;
         }
-        finally { if (download) failures.Finish(); }
+        finally { if (download) failures.Finish(downloaded); }
     }
 
     void ObserveNodeHealth(IReadOnlyList<(string Name, bool Healthy, bool ConfirmedByRetry)> results)
@@ -1065,15 +1066,17 @@ internal sealed class TunnelController : IDisposable
 
     async Task RefreshAfterNodeFailure()
     {
+        bool downloaded = false;
         try
         {
             var result = await Run("已确认有节点失效，正在更新订阅…", () => ImportSubscription(Subscription), "节点失效后自动更新订阅失败。");
+            downloaded = result.Ok;
             diagnostics.Write("subscription_refresh", new { trigger = "node_failure", outcome = result.Ok ? "saved_pending" : "failed",
                 nodes = result.ImportedNodes });
             RecordSubscriptionEvent("发现失效节点 · " +
-                (result.Ok ? "新订阅已保存，当前连接继续使用已加载节点" : "更新失败，可在管理订阅中重试"));
+                (result.Ok ? "新订阅已保存，当前连接继续使用已加载节点" : "更新失败，冷却后自动重试"));
         }
-        finally { failures.Finish(); }
+        finally { failures.Finish(downloaded); }
     }
 
     async Task RefreshDailySubscription(DateTimeOffset now)

@@ -19,7 +19,7 @@ internal sealed class NodeFailureTracker
     State state = new(null, []);
     string? path;
     byte[] nodeKey = [];
-    bool updating;
+    HashSet<string>? refreshing;
 
     public NodeFailureTracker() : this(Path.Combine(CoreSession.Home, "node-failures")) { }
 
@@ -33,6 +33,7 @@ internal sealed class NodeFailureTracker
         {
             if (path == next) return;
             path = next;
+            refreshing = null;
             suspects.Clear();
             nodeKey = id is null ? [] : SHA256.HashData(Encoding.UTF8.GetBytes("node-failure:v1:" + subscriptionUrl!.Trim()));
             state = new(null, []);
@@ -56,6 +57,7 @@ internal sealed class NodeFailureTracker
             if (healthy)
             {
                 suspects.Remove(key);
+                refreshing?.Remove(key);
                 if (state.Nodes.Remove(key)) Save(state);
                 return NodeFailureObservation.None;
             }
@@ -77,21 +79,29 @@ internal sealed class NodeFailureTracker
     {
         lock (gate)
         {
-            if (path is null || updating || (!poolUnavailable && !state.Nodes.ContainsValue(Failure.Pending)))
+            if (path is null || refreshing is not null || (!poolUnavailable && !state.Nodes.ContainsValue(Failure.Pending)))
                 return false;
             if (state.LastAttempt is { } last && now - last < Cooldown) return false;
-            // Persist the entire batch before starting the request so a restart cannot replay it.
-            var batch = new State(now, state.Nodes.ToDictionary(x => x.Key, _ => Failure.Attempted));
-            if (!Save(batch)) return false;
-            state = batch;
-            updating = true;
+            // Persist the cooldown even across restarts. Only a successful refresh consumes failures.
+            var attempt = state with { LastAttempt = now };
+            if (!Save(attempt)) return false;
+            state = attempt;
+            refreshing = state.Nodes.Where(x => x.Value == Failure.Pending).Select(x => x.Key).ToHashSet();
             return true;
         }
     }
 
-    public void Finish()
+    public void Finish(bool success)
     {
-        lock (gate) updating = false;
+        lock (gate)
+        {
+            var batch = refreshing;
+            refreshing = null;
+            if (!success || batch is not { Count: > 0 }) return;
+            foreach (var key in batch)
+                if (state.Nodes.ContainsKey(key)) state.Nodes[key] = Failure.Attempted;
+            Save(state);
+        }
     }
 
     bool Save(State snapshot)
