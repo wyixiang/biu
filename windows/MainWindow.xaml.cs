@@ -215,8 +215,8 @@ public partial class MainWindow : Window
         ProfileDates.Text = string.Join("  ·  ", dates);
         ProfileDates.Visibility = ShowIf(dates.Count > 0);
         if (quota is not null)
-            dates.Insert(0, usedLabel is null ? $"更新于 {LocalTime(quota.UpdatedAt)}"
-                : $"{usedLabel}  ·  更新于 {LocalTime(quota.UpdatedAt)}");
+            dates.Insert(0, usedLabel is null ? $"更新于 {TunnelMetrics.LocalTime(quota.UpdatedAt)}"
+                : $"{usedLabel}  ·  更新于 {TunnelMetrics.LocalTime(quota.UpdatedAt)}");
         QuotaDetail.Text = dates.Count > 0 ? string.Join(Environment.NewLine, dates) : savedUrl ? "可向服务商刷新用量。" : "";
     }
 
@@ -241,13 +241,9 @@ public partial class MainWindow : Window
         string ping = sample?.TestedAt is not null ? TunnelMetrics.NodeDelay(sample) : "—";
         string speed = sample?.SpeedTestedAt is not null ? TunnelMetrics.NodeBandwidth(sample.DownloadMbps, sample.SpeedStatus) : "—";
         QualitySummary.Text = $"延迟  {ping}     ·     下载测速  {speed}";
-        if (TunnelMetrics.NodeTestTime(sample) is { } last)
-            QualityTime.Text = $"最近测速 {LocalTime(last)}";
-        else QualityTime.Text = state.SelectedNode == CoreSession.Automatic ? "等待当前节点的测速结果" : "可手动测试当前节点延迟";
+        QualityTime.Text = TunnelMetrics.MeasurementTimes(sample) ??
+            (state.SelectedNode == CoreSession.Automatic ? "等待当前节点的测速结果" : "可手动测试当前节点延迟");
     }
-
-    static string LocalTime(DateTimeOffset time) =>
-        time.ToLocalTime().ToString(time.LocalDateTime.Date == DateTime.Today ? "HH:mm" : "MM-dd HH:mm");
 
     void RefreshEntry()
     {

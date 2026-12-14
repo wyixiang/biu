@@ -123,10 +123,10 @@ public partial class TaskbarBar : Window
         string speed = sample?.DownloadMbps is double mbps ? $"{mbps:0.##} Mbps" : "— Mbps";
         Quality.Text = !state.Connected ? "biu" : state.RoutingMode == "direct" ? "直接访问网络" : $"{latency}   ·   {speed}";
         Indicator.Fill = SystemParameters.HighContrast ? SystemColors.HighlightBrush : Ink(state.Connected ? "#118C79" : "#858F9E");
-        string measured = TunnelMetrics.NodeTestTime(sample)?.ToLocalTime().ToString("HH:mm") ?? "等待测速";
+        string measured = TunnelMetrics.MeasurementTimes(sample) ?? "等待测速";
         Surface.ToolTip = state.Connected && state.RoutingMode == "direct" ? "直连策略。右侧显示实时下载与上传。"
             : state.Connected
-            ? $"{Node.Text}\n节点测速（{measured}）  {latency}  /  {speed}\n右侧箭头显示隧道实时下载与上传。单击打开主窗口。"
+            ? $"{Node.Text}\n{latency}  /  {speed}\n{measured}\n右侧箭头显示隧道实时下载与上传。单击打开主窗口。"
             : "biu 已断开。单击打开主窗口。";
         UpdateTraffic();
     }

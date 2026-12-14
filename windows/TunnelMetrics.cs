@@ -45,6 +45,19 @@ internal static class TunnelMetrics
         _ => "等待"
     };
 
+    public static string LocalTime(DateTimeOffset time) =>
+        time.ToLocalTime().ToString(time.LocalDateTime.Date == DateTime.Today ? "HH:mm" : "MM-dd HH:mm");
+
+    // A latency-only probe must not make an earlier download result look fresh.
+    public static string? MeasurementTimes(LatencyRow? row)
+    {
+        string? delay = row?.TestedAt is { } ping ? LocalTime(ping) : null;
+        string? download = row?.SpeedTestedAt is { } speed ? LocalTime(speed) : null;
+        if (delay is null) return download is null ? null : $"下载测速 {download}";
+        if (download is null) return $"延迟 {delay}";
+        return delay == download ? $"最近测速 {delay}" : $"延迟 {delay}  ·  下载测速 {download}";
+    }
+
     public static DateTimeOffset? NodeTestTime(LatencyRow? row) =>
         row?.SpeedTestedAt is { } speed && (row.TestedAt is null || speed > row.TestedAt) ? speed : row?.TestedAt;
 }
