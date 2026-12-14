@@ -75,9 +75,14 @@ ikerRule 由独立的 [公开共享配置](https://github.com/wyixiang/ikerRule/
 .\PersonalTunnel.Cli.exe rules check --config .\rules\ikerRule.yaml
 .\PersonalTunnel.Cli.exe rules update --file .\rules\ikerRule.yaml
 .\PersonalTunnel.Cli.exe rules update --github
+.\PersonalTunnel.Cli.exe rules reload
 ```
 
-`rules update --github` 可直接读取公开规则。发布者使用 `rules publish --file <路径> --github-token-stdin` 校验并发布共享配置，发布令牌通过标准输入传入，需有公开规则仓库的 `Contents: Read and write` 权限。发布只修改 `wyixiang/ikerRule` 的 `main` 分支上的 `rules/ikerRule.yaml`，检测到远端并发修改时会失败。多人编辑时可加 `--expect-sha <文件 SHA>`，使用开始修改前在公开规则仓库取得的版本防止旧稿覆盖新规则。Windows 保存新配置后在下次连接读取。
+`rules update --github` 可直接读取公开规则。发布者使用 `rules publish --file <路径> --github-token-stdin` 校验并发布共享配置，发布令牌通过标准输入传入，需有公开规则仓库的 `Contents: Read and write` 权限。发布只修改 `wyixiang/ikerRule` 的 `main` 分支上的 `rules/ikerRule.yaml`，检测到远端并发修改时会失败。多人编辑时可加 `--expect-sha <文件 SHA>`，使用开始修改前在公开规则仓库取得的版本防止旧稿覆盖新规则。Windows 保存新配置后在下次连接读取。系统代理模式下也可在测速结束后执行 `rules reload`，在保留内核和现有连接的情况下重新载入规则。加载时会短暂拒绝新连接，旧连接继续沿用原出口。如果无法恢复节点和分流策略，biu 会断开并恢复系统代理设置。
+
+Windows 的 ikerRule 对 Windows Update、Edge 更新和传递优化服务使用专用直连域名。对于[直接访问缓存 IP 的下载](https://learn.microsoft.com/en-us/windows/deployment/do/waas-delivery-optimization-faq)，biu 从本机 Windows 传递优化任务读取缓存地址，只为来源域名有明确直连规则的任务生成单个公网 IP 的 TCP 80 规则。可以在「查看规则 → 微软更新缓存（本机）」查看。地址不写入共享配置。手动例外和明确的网络规则优先，发现服务不可用时尝试撤销旧的缓存地址。连接时及之后每两分钟重新查询，命中直连域名规则或裸 IP 的 HTTP 代理兜底时会提前复查。系统尚未报告地址时，首个请求可能仍走代理。规则只影响新连接。
+
+#### 本机例外与多机日志
 
 本机例外文件为 `%LOCALAPPDATA%\PersonalTunnel\routing-overrides.txt`。每行可写 `DOMAIN`、`DOMAIN-SUFFIX`、`IP-CIDR` 或 `IP-CIDR6`，后接目标和 `DIRECT` 或 `PROXY`。以 `#` 开头的行是注释。用 `rules check --file <路径>` 校验候选文件，例外在下次连接时生效。路由日志在同一目录的 `logs` 下，按日生成 JSONL，记录目标域名或 IP、命中规则、出口和连接结果。日志去除 URL 路径和查询参数，保留 14 天，每天约 8 MB 上限。
 

@@ -61,6 +61,33 @@ var split = new TrafficLogExchange(day, day);
 split.AddMachine([new(day, new(1, 12), [new("github.com", true, new(1, 12),
     new() { ["a.exe"] = new(0, 8), ["b.exe"] = new(0, 5) })])]);
 Check(split.Report() is { IgnoredFiles: 1, AttributedBytes: 0 }, "combined tool totals cannot exceed the target");
+var bundled = File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "rules", "ikerRule.yaml"));
+string[] rules;
+var exceptions = Path.GetTempFileName();
+try
+{
+    rules = RoutingRules.IkerRules(exceptions, bundled);
+    File.WriteAllText(exceptions, "IP-CIDR,8.8.8.8/32,PROXY");
+    var overridden = RoutingRules.IkerRules(exceptions, bundled);
+    var manual = Array.IndexOf(overridden, RoutingRules.ReadOverrides(exceptions).Single());
+    var cacheIndex = Array.IndexOf(overridden, DeliveryCache.Rule);
+    Check(manual >= 0 && manual < cacheIndex && cacheIndex < Array.IndexOf(overridden, $"MATCH,{CoreSession.Group}"),
+        "manual proxy takes precedence over delivery cache and final fallback");
+}
+finally { File.Delete(exceptions); }
+const string origin = "http://msedge.b.tlu.dl.delivery.mp.microsoft.com/package";
+var cache = DeliveryCache.Build([("8.8.8.8", origin), ("8.8.8.8", origin), ("10.0.0.1", origin),
+    ("8.8.4.4", "https://notdelivery.mp.microsoft.com"), ("8.8.4.4", "https://delivery.mp.microsoft.com.evil.invalid"),
+    ("8.8.4.4", "https://github.com"), ("8.8.4.4/24", origin)], rules);
+Check(cache is ["AND,((NETWORK,TCP),(DST-PORT,80),(IP-CIDR,8.8.8.8/32,no-resolve))"], "cache scope and suffix boundaries");
+Check(DeliveryCache.Build([("8.8.8.8", origin)], ["DOMAIN-SUFFIX,delivery.mp.microsoft.com,PROXY", ..rules]).Length == 0,
+    "local exceptions win");
+var rotated = DeliveryCache.Build([("8.8.4.4", origin)], rules);
+Check(rotated is ["AND,((NETWORK,TCP),(DST-PORT,80),(IP-CIDR,8.8.4.4/32,no-resolve))"] &&
+    DeliveryCache.Build([], rules).Length == 0, "rotated cache replaces old address, empty jobs clear it");
+if (args.Contains("--live"))
+    Console.WriteLine($"Windows cached endpoints {DeliveryCache.Discover(rules).Length}");
+
 var instant = now.AddHours(1);
 var routine = new NodeCheckSchedule();
 routine.Start(instant, instant, instant.AddSeconds(2));

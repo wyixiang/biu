@@ -32,7 +32,7 @@ public partial class RoutingRulesView : UserControl
         try
         {
             var sources = new List<Source> { new("rules", "策略匹配顺序"), new("ikerConfig", "ikerRule 共享配置"),
-                new("overrides", "本机例外原文") };
+                new("overrides", "本机例外原文"), new("deliveryCache", "微软更新缓存（本机）") };
             if (mode != "rules") sources.Add(new("loyalRules", "开源白名单匹配顺序（预览）"));
             sources.AddRange(RoutingRules.SourceFiles.Select(file => new Source(file,
                 mode == "rules" ? file : $"{file}（预览）")));
@@ -65,7 +65,8 @@ public partial class RoutingRulesView : UserControl
         {
             "rules" => "按行号从上到下匹配，首条命中的规则决定流向。",
             "ikerConfig" => "ikerRule.yaml · 本机已保存的共享配置，连接时读取。",
-            "overrides" => "routing-overrides.txt · 磁盘原文。修改在下次连接使用 ikerRule 时生效。",
+            "overrides" => "routing-overrides.txt · 磁盘原文。重新加载规则或下次连接使用 ikerRule 时生效。",
+            "deliveryCache" => "Windows 传递优化发现的缓存地址，仅用于 ikerRule 的更新下载直连。",
             "loyalRules" => "Loyalsoldier 白名单 · 仅供查看，切换至「规则」策略后生效。",
             _ => mode == "rules" ? $"Loyalsoldier · {source.Id}" : $"Loyalsoldier · {source.Id} · 仅供查看"
         };

@@ -27,6 +27,7 @@ const string usage = """
       show rules                     查看路由匹配顺序、例外和内置规则集
       rules list [--overrides | --iker-config]  查看生效规则、本机例外或共享配置
       rules check [--file <路径> | --config <路径>]  用 Mihomo 校验分流规则
+      rules reload                    在系统代理模式下重新加载已保存的规则
       rules update --file <路径>     校验并保存 ikerRule 配置
       rules update --github           从公开的 GitHub 仓库同步 ikerRule
       rules publish --file <路径> --github-token-stdin [--expect-sha <文件 SHA>]  校验并发布 ikerRule 到 GitHub
@@ -103,6 +104,7 @@ try
         ["import", "--url-stdin"] when Console.IsInputRedirected => new("import-url", Console.ReadLine()),
         ["connect"] or ["connect", "--proxy"] => new("connect", "proxy"),
         ["connect", "--tun"] => new("connect", "tun"),
+        ["rules", "reload"] => new("reload-rules"),
         ["rules", "check"] => new("check-rules"),
         ["rules", "check", "--file", var path] => new("check-rules", Path.GetFullPath(path)),
         ["rules", "check", "--config", var path] => new("check-iker-config", Path.GetFullPath(path)),

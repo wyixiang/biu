@@ -13,7 +13,7 @@ internal static class RoutingRules
     public const int SharedRulesMaxBytes = 256 * 1024;
     static string BundledIkerRulesPath => Path.Combine(AppContext.BaseDirectory, "rules", "ikerRule.yaml");
     static readonly UTF8Encoding Utf8 = new(false, true);
-    sealed record SharedRules(string Original, string[] Rules, int OverrideIndex);
+    sealed record SharedRules(string Original, string[] Rules, int OverrideIndex, int ProxyFallback);
 
     const string LoyalDirectory = "rulesets/loyalsoldier-cec50d048ba4";
     static readonly (string Name, string Behavior)[] LoyalProviders =
@@ -54,6 +54,12 @@ internal static class RoutingRules
             _ => throw new TunnelException("不支持的路由策略。")
         };
         if (routingMode == "rules") AddLoyalProviders(config);
+        if (routingMode == "ikerRule")
+        {
+            var providers = new Dictionary<string, object>();
+            DeliveryCache.Provider.Register(providers);
+            config["rule-providers"] = providers;
+        }
     }
 
     // Gate 0 starts enabled. The controller applies the switches before removing the gate.
@@ -61,8 +67,9 @@ internal static class RoutingRules
     public static string[] ApplySwitchable(Dictionary<string, object> config, string? overrideFile = null)
     {
         SetGeoSettings(config);
-        AddLoyalProviders(config);
         var ikerRules = IkerRules(overrideFile);
+        var providers = AddLoyalProviders(config);
+        DeliveryCache.Provider.Register(providers, reset: true);
         config["rules"] = (string[])["MATCH,REJECT", .. SwitchableBlocks.SelectMany(block => block.Rules), .. ikerRules];
         return ikerRules;
     }
@@ -80,6 +87,8 @@ internal static class RoutingRules
                 _ => throw new TunnelException("无法读取此路由策略。")
             };
         }
+        if (source == "deliveryCache")
+            return loadedIkerRules is not null && mode == "ikerRule" ? DeliveryCache.Provider.Applied : [];
         if (source == "loyalRules") return LoyalRules;
         if (source == "ikerConfig") return LoadSharedRules().Original.Split(["\r\n", "\n", "\r"], StringSplitOptions.None);
         if (source == "overrides") return File.Exists(OverridePath) ? File.ReadLines(OverridePath) : [];
@@ -108,10 +117,16 @@ internal static class RoutingRules
         return disabled;
     }
 
-    static string[] IkerRules(string? overrideFile, byte[]? data = null)
+    internal static string[] IkerRules(string? overrideFile, byte[]? data = null)
     {
         var shared = data is null ? LoadSharedRules() : ParseSharedRules(data);
-        return [.. shared.Rules.Take(shared.OverrideIndex), .. ReadOverrides(overrideFile), .. shared.Rules.Skip(shared.OverrideIndex)];
+        // Explicit proxy and reject rules take priority over temporary, verified direct paths.
+        var rules = shared.Rules.ToList();
+        // Bare-IP cache entries belong immediately before the final proxy fallback.
+        // Preserve every earlier explicit domain, network and local exception.
+        rules.Insert(shared.ProxyFallback, DeliveryCache.Rule);
+        rules.InsertRange(shared.OverrideIndex, ReadOverrides(overrideFile));
+        return rules.ToArray();
     }
 
     public static int ValidateSharedRules(byte[] data) => ParseSharedRules(data).Rules.Length;
@@ -166,7 +181,7 @@ internal static class RoutingRules
         int number = 0;
         int overrideIndex = -1;
         bool header = false;
-        bool proxyFallback = false;
+        int proxyFallback = -1;
         bool rejectFallback = false;
         while (reader.ReadLine() is { } raw)
         {
@@ -174,7 +189,7 @@ internal static class RoutingRules
             var line = raw.TrimEnd();
             if (line == "  # personal-overrides")
             {
-                if (!header || overrideIndex >= 0 || proxyFallback) throw InvalidShared(number);
+                if (!header || overrideIndex >= 0 || proxyFallback >= 0) throw InvalidShared(number);
                 overrideIndex = rules.Count;
                 continue;
             }
@@ -190,17 +205,17 @@ internal static class RoutingRules
             if (value.Length == 0 || value.Contains('\'') || value.Any(char.IsControl)) throw InvalidShared(number);
             var fields = value.Split(',');
             if (fields.Any(field => field.Length == 0 || field != field.Trim())) throw InvalidShared(number);
-            if (value == "MATCH,PROXY" && overrideIndex >= 0 && !proxyFallback)
+            if (value == "MATCH,PROXY" && overrideIndex >= 0 && proxyFallback < 0)
             {
-                proxyFallback = true;
+                proxyFallback = rules.Count;
                 rules.Add($"MATCH,{CoreSession.Group}");
             }
-            else if (value == "MATCH,REJECT" && proxyFallback && !rejectFallback)
+            else if (value == "MATCH,REJECT" && proxyFallback >= 0 && !rejectFallback)
             {
                 rejectFallback = true;
                 rules.Add(value);
             }
-            else if (!proxyFallback && IsSharedRule(fields))
+            else if (proxyFallback < 0 && IsSharedRule(fields))
             {
                 if (fields[2] == "PROXY") fields[2] = CoreSession.Group;
                 rules.Add(string.Join(',', fields));
@@ -208,7 +223,7 @@ internal static class RoutingRules
             else throw InvalidShared(number);
         }
         if (!rejectFallback) throw new TunnelException("ikerRule.yaml 缺少本机例外位置或末尾的代理和拒绝规则。");
-        return new(original, rules.ToArray(), overrideIndex);
+        return new(original, rules.ToArray(), overrideIndex, proxyFallback);
     }
 
     static bool IsSharedRule(string[] fields)
@@ -243,7 +258,7 @@ internal static class RoutingRules
         };
     }
 
-    static void AddLoyalProviders(Dictionary<string, object> config)
+    static Dictionary<string, object> AddLoyalProviders(Dictionary<string, object> config)
     {
         var root = Path.Combine(CoreSession.Home, LoyalDirectory);
         var archive = Path.Combine(AppContext.BaseDirectory, "Assets", "Rules", "loyalsoldier.zip");
@@ -269,6 +284,7 @@ internal static class RoutingRules
             providers.Add(name, new { type = "file", behavior, format = "yaml", path = $"{LoyalDirectory}/{file}" });
         }
         config["rule-providers"] = providers;
+        return providers;
     }
 
     public static string[] ReadOverrides(string? path = null)

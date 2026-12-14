@@ -191,6 +191,20 @@ internal sealed class TunnelController : IDisposable
         "latency-cancel" => Task.FromResult(CancelLatencyReport()),
         "list-rules" when request.Argument is "rules" or "overrides" or "ikerConfig" =>
             Task.FromResult(ListRules(request.Argument)),
+        "reload-rules" => Run("正在加载分流规则…", async () =>
+        {
+            var current = RequireConnection();
+            if (mode != "proxy") throw new TunnelException("TUN 模式请在下次连接时载入新规则。");
+            if (nodeProbe is not null || latencyReports.IsRunning)
+                throw new TunnelException("请在本轮测速结束后重新加载规则。");
+            try { await current.ReloadProxyRules(routingMode); }
+            catch (RuleRestoreException)
+            {
+                Stop();
+                throw new TunnelException("无法恢复原节点和分流策略，已断开连接并恢复系统代理设置。");
+            }
+            return Result(true, "新规则已加载，已有连接沿用原出口。");
+        }, "加载规则失败，请检查当前连接。"),
         "check-rules" => Run("正在校验分流规则…", () => CheckRules(request.Argument), "无法校验分流规则。"),
         "check-iker-config" or "check-iker-config-data" or "update-iker-config" or "update-iker-config-data" when request.Argument is { } input =>
             Run("正在校验 ikerRule 配置…", () => ConfigureIkerRules(request.Command, input), "无法读取或保存 ikerRule 配置。"),

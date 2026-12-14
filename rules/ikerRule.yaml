@@ -18,6 +18,13 @@ rules:
   - 'IP-CIDR6,fe80::/10,DIRECT,no-resolve'
   - 'IP-CIDR6,ff00::/8,DIRECT,no-resolve'
   # personal-overrides
+  # Windows Update, Delivery Optimization and Edge Update
+  - 'DOMAIN-SUFFIX,windowsupdate.com,DIRECT'
+  - 'DOMAIN-SUFFIX,update.microsoft.com,DIRECT'
+  - 'DOMAIN-SUFFIX,windowsupdate.microsoft.com,DIRECT'
+  - 'DOMAIN-SUFFIX,delivery.mp.microsoft.com,DIRECT'
+  - 'DOMAIN-SUFFIX,do.dsp.mp.microsoft.com,DIRECT'
+  - 'DOMAIN,msedge.api.cdp.microsoft.com,DIRECT'
   - 'GEOSITE,google,PROXY'
   - 'GEOSITE,youtube,PROXY'
   - 'GEOSITE,github,PROXY'

@@ -239,7 +239,8 @@ internal sealed class CoreSession : IDisposable
         var path = Path.Combine(Home, "runtime-" + Guid.NewGuid().ToString("N") + ".json");
         try
         {
-            await File.WriteAllTextAsync(path, Config(controller, Path.GetFileName(provider), tun, auxiliary));
+            await File.WriteAllTextAsync(path, Config(controller, Path.GetFileName(provider), tun, auxiliary, out var rules));
+            LoadedIkerRules = rules;
             var launch = new ProcessStartInfo(Core)
             {
                 UseShellExecute = false, CreateNoWindow = true
@@ -300,6 +301,19 @@ internal sealed class CoreSession : IDisposable
         var token = logReader.Token;
         _ = MonitorRoutingLog(token);
         _ = Task.Run(() => MonitorTrafficAudit(token), token);
+        StartDeliveryMonitor();
+    }
+
+    readonly DeliveryCache delivery = new();
+    CancellationTokenSource? deliveryMonitor;
+    void StartDeliveryMonitor()
+    {
+        deliveryMonitor?.Cancel();
+        deliveryMonitor?.Dispose();
+        deliveryMonitor = CancellationTokenSource.CreateLinkedTokenSource(logReader.Token);
+        var token = deliveryMonitor.Token;
+        if (LoadedIkerRules is { } policy && policy.Contains(DeliveryCache.Rule))
+            _ = Task.Run(() => delivery.Monitor(api, policy, token), token);
     }
 
     internal void FlushTrafficAudit() => trafficAudit.Flush();
@@ -364,7 +378,7 @@ internal sealed class CoreSession : IDisposable
                         using var entry = JsonDocument.Parse(line);
                         var type = entry.RootElement.GetProperty("type").GetString();
                         if (entry.RootElement.GetProperty("payload").GetString() is { } payload)
-                            log.Capture(type, payload, logPolicy);
+                            log.Capture(type, payload, logPolicy, delivery);
                     }
                 }
                 catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException) { }
@@ -458,6 +472,51 @@ internal sealed class CoreSession : IDisposable
             using var response = await api.DeleteAsync($"connections/{id}", token);
             response.EnsureSuccessStatusCode();
         });
+    }
+
+    // A non-forced reload keeps the mixed listener and established sockets. The new rule
+    // gate rejects fresh dials until both the old node and the mode have been restored.
+    public async Task ReloadProxyRules(string policy)
+    {
+        using var before = await ReadTunnelGroup();
+        var selected = before.RootElement.GetProperty("now").GetString()
+            ?? throw new TunnelException("无法确认当前节点。");
+        deliveryMonitor?.Cancel();
+        try
+        {
+            var payload = Config(apiPort, Path.GetFileName(Provider), false, false, out var rules);
+            using var body = new StringContent(JsonSerializer.Serialize(new { payload }), Encoding.UTF8, "application/json");
+            logPolicy = "switching";
+            try
+            {
+                using var response = await api.PutAsync("configs?force=false", body);
+                response.EnsureSuccessStatusCode();
+                LoadedIkerRules = rules;
+            }
+            finally
+            {
+                // A lost response does not tell us whether Mihomo installed the new gate.
+                try { await RestoreSelector(); }
+                catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException)
+                {
+                    try { await RestoreSelector(); }
+                    catch (Exception retry) when (retry is HttpRequestException or OperationCanceledException)
+                    {
+                        throw new RuleRestoreException(retry);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            if (!logReader.IsCancellationRequested && logPolicy != "switching") StartDeliveryMonitor();
+        }
+
+        async Task RestoreSelector()
+        {
+            await Select(selected);
+            await SetRoutingMode(policy);
+        }
     }
 
     public async Task SetRoutingMode(string value)
@@ -596,8 +655,9 @@ internal sealed class CoreSession : IDisposable
         finally { File.Delete(path); }
     }
 
-    string Config(int controller, string provider, bool tun, bool auxiliary)
+    string Config(int controller, string provider, bool tun, bool auxiliary, out string[]? loadedRules)
     {
+        loadedRules = null;
         string? uplink = tun ? null : WindowsProxyRoute.UplinkBehindTunnel();
         var dns = new Dictionary<string, object> { ["enable"] = tun || uplink is not null, ["ipv6"] = true };
         if (tun)
@@ -669,7 +729,7 @@ internal sealed class CoreSession : IDisposable
                 listeners.Add(ProbeListener($"{ReportInboundPrefix}-{slot + 1}", selector, reportPorts[slot], reportPassword));
             }
             config["listeners"] = listeners;
-            LoadedIkerRules = RoutingRules.ApplySwitchable(config);
+            loadedRules = RoutingRules.ApplySwitchable(config);
         }
         if (tun)
             config["tun"] = new Dictionary<string, object>
@@ -697,6 +757,7 @@ internal sealed class CoreSession : IDisposable
     public void Dispose()
     {
         logReader.Cancel();
+        deliveryMonitor?.Dispose();
         trafficAudit.Dispose();
         logReader.Dispose();
         job.Dispose();
@@ -711,5 +772,7 @@ internal sealed class CoreSession : IDisposable
 }
 
 internal sealed class TunnelException(string message) : Exception(message);
+
+internal sealed class RuleRestoreException(Exception inner) : Exception("无法恢复原节点和分流策略。", inner);
 
 internal sealed class ProviderReloadException() : Exception("无法确认内核已恢复旧节点列表。");
