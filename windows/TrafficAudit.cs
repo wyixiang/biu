@@ -15,8 +15,41 @@ internal readonly record struct TrafficBytes(long Upload, long Download)
     static long Add(long a, long b) => a > long.MaxValue - b ? long.MaxValue : a + b;
 }
 
-internal sealed record TrafficTarget(string Target, bool ViaProxy, TrafficBytes Bytes);
-internal sealed record TrafficDay(DateOnly Day, TrafficBytes Engine, TrafficTarget[] Targets);
+// Keep a single row per destination and route so older readers still see correct totals.
+// Any difference between Bytes and Tools represents an unknown process.
+internal sealed record TrafficTarget(string Target, bool ViaProxy, TrafficBytes Bytes,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Dictionary<string, TrafficBytes>? Tools = null);
+internal sealed record TrafficDay(DateOnly Day, TrafficBytes Engine, TrafficTarget[] Targets,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DateTimeOffset? SampledAt = null);
+
+internal sealed class TrafficBucket
+{
+    TrafficBytes bytes;
+    Dictionary<string, TrafficBytes>? tools;
+
+    public void Add(TrafficBytes delta, string? tool)
+    {
+        bytes += delta;
+        if (tool is not null) AddTool(tool, delta);
+    }
+
+    public void Merge(TrafficTarget row)
+    {
+        bytes += row.Bytes;
+        if (row.Tools is not null)
+            foreach (var (tool, delta) in row.Tools) AddTool(tool, delta);
+    }
+
+    void AddTool(string tool, TrafficBytes delta)
+    {
+        tools ??= new(StringComparer.Ordinal);
+        if (tools.Count < MaxTools || tools.ContainsKey(tool))
+            tools[tool] = tools.GetValueOrDefault(tool) + delta;
+    }
+
+    internal const int MaxTools = 256;
+    public TrafficTarget Row((string Target, bool ViaProxy) key) => new(key.Target, key.ViaProxy, bytes, tools);
+}
 
 internal sealed class TrafficAudit(string directory) : IDisposable
 {
@@ -24,13 +57,21 @@ internal sealed class TrafficAudit(string directory) : IDisposable
     internal const int MaxTargets = 40000;
     internal const int MaxDailyBytes = 8 * 1024 * 1024;
     static readonly TimeSpan FlushPeriod = TimeSpan.FromSeconds(30);
+    static readonly TimeSpan TransferWindow = TimeSpan.FromSeconds(25);
     readonly object gate = new();
-    readonly Dictionary<(string Target, bool ViaProxy), TrafficBytes> pending = [];
+    readonly Dictionary<(string Target, bool ViaProxy), TrafficBucket> pending = [];
     Dictionary<Guid, TrafficBytes>? previous;
     TrafficBytes previousEngine, engineDelta;
     DateOnly day;
-    DateTimeOffset lastFlush;
+    DateTimeOffset lastFlush, sampledAt;
     bool previousIkerRule, closed;
+    readonly Dictionary<string, DateTimeOffset> transfers = new(StringComparer.Ordinal);
+
+    public bool HasRecentTransfer(string node, DateTimeOffset now)
+    {
+        lock (gate)
+            return transfers.TryGetValue(node, out var at) && now >= at && now - at < TransferWindow;
+    }
 
     public void Capture(JsonElement snapshot, DateTimeOffset now, bool ikerRule)
     {
@@ -51,9 +92,12 @@ internal sealed class TrafficAudit(string directory) : IDisposable
                 engineDelta = default;
                 day = today;
             }
-            bool record = ikerRule && previousIkerRule && previous is not null &&
+            bool continuous = previous is not null && previousIkerRule == ikerRule &&
                 engine.Upload >= previousEngine.Upload && engine.Download >= previousEngine.Download;
-            if (record) engineDelta += engine - previousEngine;
+            bool recent = continuous && now >= sampledAt && now - sampledAt < TransferWindow;
+            sampledAt = now;
+            if (!recent) transfers.Clear();
+            if (continuous && ikerRule) engineDelta += engine - previousEngine;
             var current = new Dictionary<Guid, TrafficBytes>();
             if (connections.ValueKind == JsonValueKind.Array)
             {
@@ -63,11 +107,21 @@ internal sealed class TrafficAudit(string directory) : IDisposable
                         !ReadCounter(connection, "upload", out long uploaded) ||
                         !ReadCounter(connection, "download", out long downloaded)) continue;
                     var bytes = new TrafficBytes(uploaded, downloaded);
-                    if (!current.TryAdd(id, bytes) || !record) continue;
+                    if (id == Guid.Empty || !current.TryAdd(id, bytes) || !continuous) continue;
                     var added = bytes - previous!.GetValueOrDefault(id);
-                    if (added.Total > 0 && Classify(connection) is { } key &&
-                        (pending.Count < MaxTargets || pending.ContainsKey(key)))
-                        pending[key] = pending.GetValueOrDefault(key) + added;
+                    if (added.Total == 0 || Classify(connection, out var node) is not { } key) continue;
+                    if (recent && key.ViaProxy && node is not null && added.Download >= 64 * 1024)
+                        transfers[node] = now;
+                    // Health evidence is useful in every proxy mode. Only ikerRule records traffic.
+                    if (!ikerRule) continue;
+                    if (!pending.TryGetValue(key, out var bucket))
+                    {
+                        if (pending.Count >= MaxTargets) continue;
+                        pending.Add(key, bucket = new());
+                    }
+                    var metadata = connection.GetProperty("metadata");
+                    string? tool = ToolName(String(metadata, "process")) ?? ToolName(String(metadata, "processPath"));
+                    bucket.Add(added, tool);
                 }
             }
             previous = current;
@@ -81,8 +135,9 @@ internal sealed class TrafficAudit(string directory) : IDisposable
         }
     }
 
-    static (string Target, bool ViaProxy)? Classify(JsonElement connection)
+    static (string Target, bool ViaProxy)? Classify(JsonElement connection, out string? node)
     {
+        node = null;
         if (!connection.TryGetProperty("metadata", out var metadata) || metadata.ValueKind != JsonValueKind.Object ||
             !connection.TryGetProperty("chains", out var chains) || chains.ValueKind != JsonValueKind.Array ||
             String(metadata, "type") == "Inner" || CoreSession.IsProbeInbound(String(metadata, "inboundName")))
@@ -90,6 +145,7 @@ internal sealed class TrafficAudit(string directory) : IDisposable
         var chain = chains.EnumerateArray().Where(link => link.ValueKind == JsonValueKind.String)
             .Select(link => link.GetString()).ToArray();
         bool proxy = chain.Contains(CoreSession.Group, StringComparer.Ordinal);
+        if (proxy && chain.Length > 1) node = chain[0];
         if (!proxy && !(chain.Length == 1 && chain[0] == "DIRECT")) return null;
         if (RouteLogExchange.IsPrivateMatch(String(connection, "rule"), String(connection, "rulePayload"))) return null;
 
@@ -97,6 +153,15 @@ internal sealed class TrafficAudit(string directory) : IDisposable
         if (string.IsNullOrEmpty(host)) host = String(metadata, "host");
         if (string.IsNullOrEmpty(host)) host = String(metadata, "destinationIP");
         return host is not null && RouteLogExchange.PublicHost(host) is { } target ? (target, proxy) : null;
+    }
+
+    internal static string? ToolName(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var name = Path.GetFileName(raw).ToLowerInvariant();
+        return name.Length is > 4 and <= 96 && name.EndsWith(".exe", StringComparison.Ordinal)
+            && char.IsLetterOrDigit(name[0]) && name.All(c => char.IsLetterOrDigit(c) || c is ' ' or '.' or '-' or '_' or '(' or ')' or '+')
+            ? name : null;
     }
 
     static string? String(JsonElement item, string property) =>
@@ -117,6 +182,8 @@ internal sealed class TrafficAudit(string directory) : IDisposable
 
     void FlushLocked()
     {
+        foreach (var (node, at) in transfers)
+            if (sampledAt - at >= TransferWindow) transfers.Remove(node);
         if (pending.Count == 0 && engineDelta.Total == 0) return;
         try
         {
@@ -124,7 +191,7 @@ internal sealed class TrafficAudit(string directory) : IDisposable
             var path = Path.Combine(directory, $"{FilePrefix}{day:yyyy-MM-dd}.jsonl");
             if (!File.Exists(path)) RoutingLog.Prune(directory, FilePrefix, day);
             var batch = new TrafficDay(day, engineDelta,
-                pending.Select(row => new TrafficTarget(row.Key.Target, row.Key.ViaProxy, row.Value)).ToArray());
+                pending.Select(row => row.Value.Row(row.Key)).ToArray(), sampledAt);
             var line = JsonSerializer.SerializeToUtf8Bytes(batch, CommandProtocol.Json);
             using var stream = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
             if (stream.Length + line.Length + 1 <= MaxDailyBytes)

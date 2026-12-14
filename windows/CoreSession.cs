@@ -106,6 +106,23 @@ internal sealed class CoreSession : IDisposable
     {
         ownsCore = true;
         StartConnectionLogging();
+        // The helper may have retained a core started by a version without process lookup.
+        _ = EnableProcessLookup(logReader.Token);
+    }
+
+    async Task EnableProcessLookup(CancellationToken token)
+    {
+        try
+        {
+            using var body = new StringContent("""{"find-process-mode":"always"}""", Encoding.UTF8, "application/json");
+            using var response = await api.PatchAsync("configs", body, token);
+            response.EnsureSuccessStatusCode();
+        }
+        catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or ObjectDisposedException)
+        {
+            if (!token.IsCancellationRequested)
+                TunnelDiagnostics.Local.Write("process_lookup_unavailable", new { errorType = ex.GetType().Name });
+        }
     }
 
     public void ReleaseToHelper() => ownsCore = false;
@@ -282,11 +299,11 @@ internal sealed class CoreSession : IDisposable
     {
         var token = logReader.Token;
         _ = MonitorRoutingLog(token);
-        _ = new WebConnectionMonitor().Run(api, () => logPolicy, token);
         _ = Task.Run(() => MonitorTrafficAudit(token), token);
     }
 
     internal void FlushTrafficAudit() => trafficAudit.Flush();
+    internal bool HasRecentTransfer(string node, DateTimeOffset now) => trafficAudit.HasRecentTransfer(node, now);
 
     internal static bool IsProbeInbound(string? name) =>
         name == ProbeInbound || name?.StartsWith(ReportInboundPrefix, StringComparison.Ordinal) == true;
@@ -300,7 +317,8 @@ internal sealed class CoreSession : IDisposable
             MaxResponseContentBufferSize = TrafficAudit.MaxDailyBytes
         };
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", secret);
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        var web = new WebConnectionMonitor();
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(500));
         try
         {
             do
@@ -312,9 +330,10 @@ internal sealed class CoreSession : IDisposable
                     response.EnsureSuccessStatusCode();
                     using var snapshot = await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(token), cancellationToken: token);
                     trafficAudit.Capture(snapshot.RootElement, DateTimeOffset.UtcNow, policy == "ikerRule" && logPolicy == policy);
+                    web.Capture(snapshot.RootElement, policy);
                 }
                 catch (Exception ex) when (ex is HttpRequestException or IOException or JsonException ||
-                    (ex is OperationCanceledException && !token.IsCancellationRequested)) { }
+                    (ex is OperationCanceledException && !token.IsCancellationRequested)) { web.Unavailable(ex); }
             }
             while (await timer.WaitForNextTickAsync(token));
         }
@@ -630,6 +649,7 @@ internal sealed class CoreSession : IDisposable
             ["external-controller"] = $"127.0.0.1:{controller}",
             ["secret"] = secret,
             ["mode"] = "rule",
+            ["find-process-mode"] = auxiliary ? "off" : "always",
             ["log-level"] = auxiliary ? "error" : "info",
             ["ipv6"] = true,
             ["profile"] = new Dictionary<string, object> { ["store-selected"] = false },

@@ -47,7 +47,7 @@ internal sealed partial class RoutingLog
         var record = new RouteEvent(host, match.Groups["protocol"].Value,
             route == CoreSession.Group ? "PROXY" : route, match.Groups["rule"].Value,
             match.Groups["value"].Value, failed ? "failed" : "connected", policy,
-            failed ? ClassifyFailure(line.AsSpan(match.Length)) : null, failed ? port : null);
+            failed ? ClassifyFailure(line.AsSpan(match.Length)) : null, port);
         var now = DateTimeOffset.Now;
         long window = now.ToUnixTimeSeconds() / 30;
         if (bucket != window) { seen.Clear(); bucket = window; }

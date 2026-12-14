@@ -194,6 +194,16 @@ internal sealed class TunnelController : IDisposable
         "check-rules" => Run("正在校验分流规则…", () => CheckRules(request.Argument), "无法校验分流规则。"),
         "check-iker-config" or "check-iker-config-data" or "update-iker-config" or "update-iker-config-data" when request.Argument is { } input =>
             Run("正在校验 ikerRule 配置…", () => ConfigureIkerRules(request.Command, input), "无法读取或保存 ikerRule 配置。"),
+        "logs-traffic" when int.TryParse(request.Argument, out int days) && days is >= 1 and <= 14 =>
+            Run("正在汇总本机流量…", async () =>
+            {
+                session?.FlushTrafficAudit();
+                var report = await Task.Run(() => TrafficLogExchange.Local(days));
+                return Result(true, "本机流量已汇总。") with
+                {
+                    LogSummary = JsonSerializer.SerializeToElement(new { traffic = report }, CommandProtocol.Json)
+                };
+            }, "无法读取本机流量日志。"),
         "logs-export" or "logs-merge" when request.Argument is { } parameters =>
             Run("正在处理路由日志摘要…", () => ExchangeRouteLogs(request.Command, parameters), "无法读取或保存路由日志摘要。"),
         "auto-region" when request.Argument is null => Task.FromResult(Result(true, $"自动选择地区 · {optimizer.Region}")),
@@ -652,8 +662,13 @@ internal sealed class TunnelController : IDisposable
                 if (selectedNode == CoreSession.Automatic && currentNode != CoreSession.Blocked && now >= nextPathCheck &&
                     (manualPathRound.HasValue || due is null))
                 {
-                    _ = OptimizeNodes(current, currentNode, NodeCheckKind.Path);
-                    return;
+                    if (!manualPathRound.HasValue && State.ActiveNode is { } actual && current.HasRecentTransfer(actual, now))
+                        nextPathCheck = now + ActivePathCheckInterval;
+                    else
+                    {
+                        _ = OptimizeNodes(current, currentNode, NodeCheckKind.Path);
+                        return;
+                    }
                 }
                 if (due is { } kind) { _ = OptimizeNodes(current, currentNode, kind); return; }
             }

@@ -1,6 +1,4 @@
 using System.Diagnostics;
-using System.IO;
-using System.Net.Http;
 using System.Text.Json;
 
 namespace PersonalTunnel;
@@ -16,39 +14,25 @@ internal sealed class WebConnectionMonitor
     public WebConnectionMonitor() : this(RoutingLog.DirectoryPath) { }
     internal WebConnectionMonitor(string directory) => log = new(directory, "web-connections-");
 
-    public async Task Run(HttpClient api, Func<string> readPolicy, CancellationToken token)
+    long lastSample;
+    bool? available;
+
+    public void Capture(JsonElement snapshot, string policy)
     {
-        using var timer = new PeriodicTimer(SampleInterval);
-        bool? available = null;
-        try
-        {
-            while (await timer.WaitForNextTickAsync(token).ConfigureAwait(false))
-            {
-                try
-                {
-                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    timeout.CancelAfter(TimeSpan.FromSeconds(5));
-                    using var response = await api.GetAsync("connections", HttpCompletionOption.ResponseHeadersRead,
-                        timeout.Token).ConfigureAwait(false);
-                    response.EnsureSuccessStatusCode();
-                    await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
-                    var snapshot = await JsonSerializer.DeserializeAsync<ConnectionList>(stream, CommandProtocol.Json,
-                        timeout.Token).ConfigureAwait(false) ?? throw new JsonException("Missing connection snapshot");
-                    var policy = readPolicy();
-                    if (available != true) log.Write("monitor_ready", new { policy });
-                    available = true;
-                    Observe(snapshot.Connections ?? [], Stopwatch.GetTimestamp(), policy);
-                }
-                catch (Exception ex) when (!token.IsCancellationRequested &&
-                    ex is (HttpRequestException or IOException or JsonException or OperationCanceledException))
-                {
-                    if (available != false) log.Write("monitor_unavailable", new { errorType = ex.GetType().Name });
-                    available = false;
-                }
-            }
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (ObjectDisposedException) when (token.IsCancellationRequested) { }
+        var now = Stopwatch.GetTimestamp();
+        if (available == true && Stopwatch.GetElapsedTime(lastSample, now) < SampleInterval) return;
+        var list = snapshot.Deserialize<ConnectionList>(CommandProtocol.Json) ?? throw new JsonException();
+        if (available != true) log.Write("monitor_ready", new { policy });
+        available = true;
+        lastSample = now;
+        Observe(list.Connections ?? [], now, policy);
+    }
+
+    public void Unavailable(Exception ex)
+    {
+        if (available != false) log.Write("monitor_unavailable", new { errorType = ex.GetType().Name });
+        available = false;
+        active.Clear();
     }
 
     internal void Observe(Connection?[] connections, long timestamp, string policy)
@@ -56,9 +40,9 @@ internal sealed class WebConnectionMonitor
         var seen = new HashSet<Guid>();
         foreach (var item in connections)
         {
-            if (item is not { Id: var id, Metadata: { Network: "tcp", Host: { } host } metadata, Chains: { } chains } ||
+            if (item is not { Id: var id, Metadata: { Network: "tcp" } metadata, Chains: { } chains } ||
                 id == Guid.Empty || WebPort(metadata.DestinationPort) is not { } port ||
-                RoutingLog.NormalizeTarget(host) is not { } target) continue;
+                RoutingLog.NormalizeTarget(string.IsNullOrEmpty(metadata.Host) ? metadata.DestinationIP ?? "" : metadata.Host) is not { } target) continue;
             string? route = chains.Contains(CoreSession.Group) ? "PROXY" : chains.Contains("DIRECT") ? "DIRECT" : null;
             if (route is null || !seen.Add(id)) continue;
 
@@ -109,7 +93,7 @@ internal sealed class WebConnectionMonitor
     internal sealed record ConnectionList(Connection?[]? Connections);
     internal sealed record Connection(Guid Id, Metadata? Metadata, long Upload, long Download, string[]? Chains,
         string? Rule, string? RulePayload);
-    internal sealed record Metadata(string? Network, string? Host, JsonElement DestinationPort);
+    internal sealed record Metadata(string? Network, string? Host, JsonElement DestinationPort, string? DestinationIP = null);
 
     sealed class Observation(Guid id, string target, int port, string route, string? rule, string? rulePayload)
     {

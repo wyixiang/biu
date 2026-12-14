@@ -30,6 +30,7 @@ const string usage = """
       rules update --file <路径>     校验并保存 ikerRule 配置
       rules update --github           从公开的 GitHub 仓库同步 ikerRule
       rules publish --file <路径> --github-token-stdin [--expect-sha <文件 SHA>]  校验并发布 ikerRule 到 GitHub
+      logs traffic [--days 1–14]     查看本机按工具和目标汇总的流量，默认 1 天（UTC）
       logs export --dir <目录> [--days 1–14]  导出最近的规则统计，默认 7 天
       logs merge --dir <目录> [--days 1–14]   合并已导出的规则统计，默认 7 天
       disconnect                     断开连接
@@ -106,6 +107,9 @@ try
         ["rules", "check", "--file", var path] => new("check-rules", Path.GetFullPath(path)),
         ["rules", "check", "--config", var path] => new("check-iker-config", Path.GetFullPath(path)),
         ["rules", "update", "--file", var path] => new("update-iker-config", Path.GetFullPath(path)),
+        ["logs", "traffic"] => new("logs-traffic", "1"),
+        ["logs", "traffic", "--days", var period] when int.TryParse(period, NumberStyles.None,
+            CultureInfo.InvariantCulture, out int count) && count is >= 1 and <= 14 => new("logs-traffic", period),
         ["logs", var action, "--dir", var path] when action is "export" or "merge" =>
             LogExchange(action, path, 7),
         ["logs", var action, "--dir", var path, "--days", var number] when
